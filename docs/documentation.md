@@ -2,13 +2,11 @@
   <img src="../img/logo-supervibe.png" alt="UniFi Ultimate - Max Supervibe" width="380">
 </p>
 
-## The most italian Ubiquiti Unifi Nodes for Node-RED
+## The most italian Ubiquiti UniFi nodes for Node-RED
 
-Control and monitor your **UniFi Network**, **UniFi Protect**, and **UniFi Access** devices directly from Node-RED.
-UniFi Ultimate brings the full power of the Ubiquiti UniFi ecosystem to Node-RED. Monitor and control UniFi Network, Protect, and Access using intuitive nodes, receive real-time events, manage devices, PoE ports, cameras, and client presence, and build powerful automation workflows without complex coding.
+Control and monitor your **UniFi Network**, **UniFi Protect** and **UniFi Access** devices directly from Node-RED.
+UniFi Ultimate brings the Ubiquiti UniFi ecosystem to Node-RED: receive real-time events, read device state, switch PoE ports, unlock doors, arm the alarm, read license plates, detect who is at home, and build automations without writing code.
 
-<br/>
-<br/>
 <br/>
 
 [![NPM version][npm-version-image]][npm-url]
@@ -25,211 +23,209 @@ UniFi Ultimate brings the full power of the Ubiquiti UniFi ecosystem to Node-RED
   <img src="../img/readmemain.png" alt="UniFi Ultimate for Node-RED — Max Supervibe" width="70%">
 </p>
 
-[View Changelog](../CHANGELOG.md)
+[View Changelog](../CHANGELOG.md) · <a href="https://youtube.com/playlist?list=PL9Yh1bjbLAYrWKtMlopN0swuQXbdJ8MFJ&si=4MmW1nNTCLrJtEHv">Watch news and tutorials on YouTube</a>
 
-<a href="https://youtube.com/playlist?list=PL9Yh1bjbLAYrWKtMlopN0swuQXbdJ8MFJ&si=4MmW1nNTCLrJtEHv">
-  Watch news and tutorials on YouTube
-</a>
+## Guides
 
-<br/>
-<br/>
+This page explains installation, connections and the behavior shared by all nodes. Each UniFi application has its own detailed guide, with every action and event:
+
+| Guide | Nodes | What it covers |
+| --- | --- | --- |
+| [UniFi Network](network.md) | **NETWORK**, **Presence Detection**, **Clients Control**, **Restart** | Sites, switches, access points, clients, PoE and port control, presence, guest Wi-Fi, Internet/WAN and device monitoring |
+| [UniFi Protect](protect.md) | **PROTECT** | Cameras, sensors, lights, chimes, viewers, NVR, alarm, sirens, relays, key fobs, Alarm Hub, license plates (LPR), event photos |
+| [UniFi Access](access.md) | **ACCESS** | Doors, readers and intercoms, door events, unlock, lock rules, emergency mode, doorbell, door-open-too-long alarm |
+
+## Requirements
+
+- **Node-RED** 3.1.1 or later and **Node.js** 18 or later.
+- A UniFi console running the application you want to use: a UniFi OS console (Cloud Gateway, Dream Machine, Cloud Key, UNVR, UniFi OS Server…) for Network and Protect, and a UniFi Access controller for Access.
+- The Node-RED host must reach the console on the local network: port `443` for Network and Protect (or the custom port of a UniFi OS Server, often `11443`), port `12445` for Access.
+- An **API key** (Network, Protect) or an **API token** (Access) created on the console. See [Credentials](#credentials).
+
+The nodes use the official local UniFi APIs, so they work without cloud access. A few features use local endpoints that Ubiquiti does not document; they are marked as such in the guides, because they may change with a UniFi update.
 
 ## Install
 
 In Node-RED:
 
-1. Open `Manage palette`.
-2. Select `Install`.
+1. Open the menu and select **Manage palette**.
+2. Open the **Install** tab.
 3. Search for `node-red-contrib-unifi-ultimate`.
-4. Install the package.
+4. Click **Install**.
 
-## Quick Start
+Or from the Node-RED user folder (usually `~/.node-red`):
 
-1. Add a config node for your UniFi product: **Unifi Network Config**, **Unifi Protect Config**, or **Unifi Access Config**.
-2. Enter your UniFi controller address and login credentials.
-3. Add the matching node to your flow.
-4. Select the device you want to control or monitor.
-5. Select the action.
-6. Click **Deploy**.
-7. Send any message into the node to run the action.
+```bash
+npm install node-red-contrib-unifi-ultimate
+```
 
-> **Tip:** For most actions, the incoming message is just a trigger — the node uses the device and action you configured in the editor.  
-> The only exception is **Clients Control** with a _controlled by msg.payload_ action: send `true` to enable (PoE or the port) and `false` to disable it, on every target in its list.
+Then restart Node-RED. The nodes appear in the **Unifi Ultimate** palette category.
 
-> **Custom port:** Each config node has an optional **Port** field. Leave it empty to use the default (`443` for Network/Protect, `12445` for Access). Set it when your controller listens on a custom port — for example a **UniFi OS server** that uses `11443`. A port written directly in the controller address (`host:port`) takes precedence over this field.
+## Quick start
 
-> **Self-signed certificates:** Each config node has an **Allow self-signed certificate** option, enabled by default. UniFi controllers almost always present a self-signed certificate, so keep it checked for UniFi OS / UXG setups. Uncheck it only if your controller uses a certificate signed by a trusted certificate authority and you want strict verification.
+1. Drag a **PROTECT**, **NETWORK** or **ACCESS** node into the flow and open it.
+2. Next to **Connection**, click the pencil to create a connection (a configuration node): enter the console address and the API key or token, then click **Verify Connection**.
+3. Choose the **Control** or **Resource** (the kind of device), then the **Device**.
+4. Choose the **Action**. Fields specific to that action appear below it.
+5. Connect a **debug** node to both outputs and click **Deploy**.
+6. If the action is a request (for example *Read Device State*), send any message into the node, for example with an **inject** node. If it is an event action (for example *Receive Events*), the node has no input and starts listening on its own after deploy.
 
-> **Optional local account:** Protect, Network, and Access config nodes include **Local User** and **Local Password**, stored in Node-RED's credential store. Protect uses this shared account for LPR text, recorded-event searches, and event images. Network Internet/WAN monitors use the local account when the controller rejects the API key on local endpoints. Access stores the fields but its actions, including door monitoring, use the API token. Leave both fields empty when they are not needed. The API key/token remains required. Protect history callers can still supply a complete per-request account to override the configured one.
+> **Tip:** the incoming message is only a trigger. The node always uses the device, action and options chosen in the editor, so you can trigger it with any message. The few exceptions, which read `msg.payload`, are listed in each guide (for example *POE controlled by msg.payload* and *Send POS Transaction*).
 
-### Guided setup and monitoring
+## Credentials
 
-Every connection has a **Verify Connection** button. It tests the values in the editor from the Node-RED host and explains reachability, certificate, authentication and permission failures. It also checks complete local credentials where used. The editor keeps inline notes minimal; detailed requirements and output examples are in the HTML help.
+Each UniFi application authenticates the nodes with its own secret. Create it on the console, then paste it into the matching connection.
 
-| Node / selection | New action or option | Result |
+### API key for UniFi Network and UniFi Protect
+
+1. Sign in to the console's local web interface (for example `https://192.168.1.1`) with an administrator account.
+2. Open **Settings** → **Control Plane** → **Integrations** (on older versions the page is in the Network or Protect application settings, under **Integrations**).
+3. Create an API key, give it a name such as `Node-RED`, and copy it: the console shows it only once.
+4. Paste it into the **API Key** field of the **Unifi Network Config** or **Unifi Protect Config** connection.
+
+The key acts with the permissions of the account that created it. Read actions work with a read-only account; actions that change something (PoE, restart, arm, PTZ…) need an account allowed to make that change.
+
+### API token for UniFi Access
+
+1. Open the UniFi Access application on the console.
+2. In **Settings**, open the **API Token** page (in the advanced settings) and create a token.
+3. Grant the permissions your flows need. For example: reading doors and devices, `view:space` for door position and *Door Open Too Long*, door unlock for *Unlock Door*, `view:system_log` for system logs and *Cancel Doorbell*.
+4. Paste the token into the **API Token** field of the **Unifi Access Config** connection.
+
+### Optional local account
+
+The Protect, Network and Access connections also have **Local User** and **Local Password**. They are needed only by a few features that use local endpoints instead of the official API:
+
+| Application | Used by | Account needs |
 | --- | --- | --- |
-| Protect / Camera | **Receive Events with Photo** | Detection in `msg.payload`, the exact event's recorded image in `msg.image`, MIME type in `msg.imageType`. |
-| Protect / Camera | **Read Recent Detections** | Inject-triggered event array, filter by detection type and time window (default 24 hours), up to 100 results. |
-| Protect / LPR, photos, history | **Known plates** | One `PLATE = friendly name` per line; LPR adds `msg.knownPlate` and optional `msg.plateName`, while photo/history rows include named `plates`. |
-| Access / Door | **Door Open Too Long** | `doorOpenTooLong` after the threshold (default 120 seconds), followed by `doorClosed`. Requires a physical DPS and token permission `view:space`. |
-| Network / UniFi Device | **Device Offline / Restored** | `deviceOffline` after a confirmed outage (default 60 seconds), then `deviceRestored`. |
-| Network / Site | **Monitor Internet and WAN** | `internetOffline` / `internetRestored`, plus native `wanFailover`, `wanActive`, `wanInactive` where supported. |
+| Protect | License plate text (LPR), **Receive Events with Photo**, **Read Recent Detections** | A local UniFi OS user allowed to view the cameras' recordings |
+| Network | **Monitor Internet and WAN**, when the console rejects the API key on its health endpoints | A local UniFi OS user with read access to the site |
+| Access | Nothing at the moment: the fields are stored only | — |
 
-All monitoring actions start on deploy, share polling on their connection (using the shortest interval for the same target) and emit one alert/recovery per transition. A controller error or unknown state goes to output 2 and resets the pending delay; it never becomes a fabricated device or Internet outage. Initial healthy state is silent. An initial open/offline state starts timing from observation, and monitoring restarts after redeploy. Polling adds up to one interval plus request time to detection. Plate names are ordinary flow settings and are included in exports; account credentials are kept in Node-RED's credential store.
+Leave both fields empty when you do not use these features. The API key or token is still required. Create a dedicated local account (not a Ubiquiti cloud account with two-factor authentication), with only the permissions it needs.
 
-Protect event photos/history require the configured local account and retained recordings. Photos are retrieved by exact event ID, with brief retries for delayed availability. The node does not substitute a current camera snapshot. History metadata in `msg.details.history` includes `from`, `to`, `hasMore`, `nextOffset` and `stoppedReason`; a search scans at most 1,000 source rows and reports incomplete or repeated-page results. The time window is recalculated for each trigger, including when using **History offset**.
+All secrets are kept in Node-RED's credential store, separately from the flow, so they are not included in flow exports or in output messages.
 
-Network Internet monitoring needs a UniFi gateway and local API support. It uses the controller's **WWW** health; one inactive WAN is not evidence of a total Internet outage. WAN transitions use native `EVT_GW_WANTransition` events for the selected site and identify the actual reported interface, without guessing which WAN is primary. The last 100 source events are checked per poll, so busy sites or long interruptions can leave gaps. Unsupported WAN event endpoints are reported separately while Internet health monitoring continues. These local APIs depend on controller version and permissions.
+## Connections (configuration nodes)
 
-Import [guided monitoring examples](../examples/unifi-guided-monitoring.json), select your connections and devices, then deploy. Each action is wired to result/error Debug nodes. See the HTML help for example messages and the details of each option.
+Each UniFi application has one configuration node: **Unifi Network Config**, **Unifi Protect Config** and **Unifi Access Config**. All the nodes using the same connection share it: it makes every request, keeps the live event streams (one WebSocket per stream type) and runs the shared polling timers, so adding nodes does not add connections to the console.
 
-<br/>
-<br/>
-<p align="left">
-  <a href="https://ui.com/switching">
-    <img src="../nodes/readme-assets/UniFi%20Network/UniFi%20Network%20Black.svg" alt="UniFi Network logo" width="430">
-  </a>
-</p>
+| Field | Description |
+| --- | --- |
+| **Controller** | The console's IP address or host name, for example `192.168.1.1`. `host:port` is also accepted. |
+| **Port** | Optional. Empty uses the default: `443` for Network and Protect, `12445` for Access. Set it for a UniFi OS Server or a custom port (for example `11443`). A port written in **Controller** wins over this field. |
+| **API Key** / **API Token** | Required. See [Credentials](#credentials). |
+| **Allow self-signed certificate** | Enabled by default, because UniFi consoles use a self-signed certificate. Disable it only if the console has a certificate from a trusted authority and you want strict verification. |
+| **Local User**, **Local Password** | Optional. See [Optional local account](#optional-local-account). |
+| **Power Poll (s)** | Network only. How often **Clients Control** reads PoE power with *Emit Power Consumption*. Default `15`. |
+| **Name** | The name shown in the editor. |
 
-Use **Network** nodes to work with:
+### Verify Connection
 
-- sites
-- UniFi devices such as switches and access points
-- connected clients such as phones, computers, and IoT devices
-- switch ports and PoE control
-- client presence detection
+Every connection has a **Verify Connection** button. It tests the values currently typed in the editor, before saving, from the Node-RED host: it checks that the console is reachable, that the certificate is accepted, that the key or token works and which read permissions it has. For Protect and Network it also checks the local account when both fields are filled in. It changes nothing on the console. The message explains what to fix: the address, the certificate option, the credentials or the permissions.
 
-Things you can do:
+If you change the address of a connection whose password is already saved, type the password again before verifying.
 
-- Check whether a device or phone is connected to your network.
-- Track presence either by the exact UniFi client ID or by client name; name matching tolerates private/rotating MAC addresses by resolving the active client again on every poll.
-- Re-send the current presence state at a fixed interval with the Presence node's **Resend** field (e.g. to keep a dashboard or home-automation system in sync).
-- Count how many clients are currently online.
-- List the site's configured networks, Wi-Fi broadcasts, and WAN interfaces.
-- List VPN servers and site-to-site VPN tunnels.
-- List existing guest Wi-Fi vouchers.
-- Create guest Wi-Fi vouchers.
-- Read CPU usage, memory, and uptime from a switch or access point.
-- Read the temperature of a switch (where supported).
-- Restart a UniFi device.
-- Control a **list of clients/ports** at once with the **Clients Control** node: pick targets by switch+port or by client (its uplink switch/port is resolved automatically) and apply one action to all of them, getting a single summary message back.
-- Switch PoE on/off or power-cycle it, and **enable/disable the whole switch port** (the UniFi _Port State_ toggle), driven by the editor or by `msg.payload`.
-- Let **Clients Control** automatically find which switch port a client is connected to.
-- Restart a whole list of switches/APs at once, or power-cycle all their active PoE ports, with the **Restart** node.
-- Get notified when any client **joins or leaves a specific network** (for example your **Guest** network), including the device name — set the **Presence Detection** node's **Watch by** to **Network (join/leave)**.
+## How the nodes work
 
-<br/>
-<br/>
-<p align="left">
-  <a href="https://store.ui.com/us/en/products/uvc-g5-pro">
-    <img src="../nodes/readme-assets/UniFi%20Protect/UniFi%20Protect%20Black.svg" alt="UniFi Protect logo" width="430">
-  </a>
-</p>
+### Requests and events
 
-Use **Protect** nodes to work with:
+Actions are of two kinds:
 
-- cameras
-- sensors (motion, contact, temperature, humidity, leak)
-- lights
-- chimes
-- viewers
-- bridges and Link Stations
-- alarm hubs and key fobs
-- sirens, relays, and speakers
-- NVR
+- **Requests** (for example *Read Device State*, *Take Snapshot*, *Unlock Door*, *Restart Device*). The node has an input: each incoming message runs the action once, and the result comes out of output 1.
+- **Events and monitors** (for example *Receive Events*, *Door Open Too Long*, *Monitor Internet and WAN*, the Presence node). The node has no input. It starts after deploy, keeps running, and emits a message every time something happens.
 
-Things you can do:
-
-- Receive motion, ring, contact, tamper, leak, and low-battery alerts.
-- Read recognized license plates (LPR) from compatible cameras as text in `msg.payload`.
-- Read the current state of a camera or sensor.
-- Take a camera snapshot.
-- Control PTZ cameras (move to preset, start/stop patrol).
-- Display a custom message on a doorbell screen.
-- Switch a viewer to a different live feed.
-- Monitor bridges, Link Stations, alarm hubs, key fobs, sirens, relays, and speakers.
-- Play or stop a siren, control relay outputs, test speaker or siren sound, and stop a siren playing on a speaker (Protect 7.4 or later).
-- Know when a sensor is mounted incorrectly: **Sensor → Receive Events → Mounted incorrectly** (Protect 7.4 or later).
-- Read and select Protect Arm Profiles, then arm or disarm the local Alarm Manager from the NVR control.
-- Trigger Alarm Manager alarms by webhook ID from the NVR control.
-- With UniFi OS's external Alarm Manager (Protect 7.4 or later, `nvr.featureFlags.useExternalAlarmManager` is `true`), use the NVR's external arm profile actions: **Read External Arm Profiles**, **Arm External Profile**, **Disarm External Profile**, **Create / Update / Delete External Arm Profile** (fields in `msg.payload`), and **Receive External Alarm Status**, which emits the profile state (`disarmed`, `arming`, `armed`, `breaching`, `breached`) in `msg.payload` as it changes, with `msg.armProfileId`, `msg.armProfileTitle` and the full profile in `msg.details.externalArmProfile`. In this mode the local arm commands and **Read Alarm State** on the NVR do not apply. The console may need a UniFi OS update before external arm profiles are available.
-- Follow ONVIF camera digital inputs and Alarm Hub enclosure tamper.
-- Send point of sale transactions from `msg.payload` to overlay them on camera footage.
-- Poll Alarm Hub armed state or NVR local alarm status with **Read Alarm State**, or follow device updates with **Receive Events → Armed / Alarm status (local)**. These are separate alarm sources; the NVR arm commands require the local Alarm Manager. See [the polling example](../examples/unifi-protect-alarm-state.json).
-
-### Read license plates (LPR)
-
-1. Enable license plate recognition on a compatible camera in UniFi Protect.
-2. In the **PROTECT** node, select **Camera**, the camera, **Receive Events**, then **License Plate (LPR)**.
-3. Open the shared **Protect connection** and enter its optional **Local User** and **Local Password** for a local UniFi OS account with permission to view that camera's recordings. Keep the API key configured there. The account is shared by every Protect node using that connection.
-4. Deploy. Each recognized plate arrives as a string such as `"AB123CD"` in `msg.payload`, with `msg.eventName = "licensePlate"`.
-
-`msg.details.lpr` contains the plate text, event ID, timestamps, and OCR confidence (0–100) when available. The original event is preserved in `msg.details.raw.event`. The first available text is emitted immediately, even at low confidence. Multiple plates are emitted separately; corrected text or a confidence increase produces another message. Identical readings and lower confidence for previously emitted text are suppressed. Every reading carries the plate string in `msg.payload`, including higher-confidence readings of unchanged text. `msg.details.lpr.isUpdate` is true for subsequent readings of the same event; confidence stays in `msg.details.lpr.confidence`. A later event with the same plate produces a new message. Startup, unrelated detections, and events without plate text produce no result; lookup failures go to the error output.
-
-The [official Protect event schema](https://developer.ui.com/protect/v7.3.47/get-v1subscribeevents) exposes the `licensePlate` detection type but does not document the recognized text. The node therefore retrieves OCR metadata from the matching event through Protect's local, unofficial events API. An active LPR node prepares the configured account's session at deploy and reuses it until the controller requires renewal. OCR supplied in a live event bypasses pending lookups. The node starts looking for OCR at vehicle detection, before the live LPR classification arrives; vehicle detection alone never produces a plate. Up to five background follow-up reads, delayed by 150, 350, 750, 1500 and 3000 milliseconds between requests, retrieve missing text or refinements without holding the first reading. The first text still depends on when Protect exposes OCR, and later readings are not guaranteed accurate. This requires the local account above and may depend on the Protect version. Credentials use Node-RED's credential storage and are not included in messages or ordinary flow exports.
-
-Importable example: [Protect LPR](../examples/unifi-protect-lpr.json).
-
-<br/>
-<br/>
-<p align="left">
-  <a href="https://ui.com/door-access">
-    <img src="../nodes/readme-assets/UniFi%20Access/UniFi%20Access%20Black.svg" alt="UniFi Access logo" width="430">
-  </a>
-</p>
-
-Use **Access** nodes to work with:
-
-- doors
-- Access devices (hubs, intercoms)
-- door events (unlock, ring, DPS, emergency)
-- lock rules and schedules
-- visitors, access policies, holiday groups, and door groups
-- recent system logs
-- doorbell actions
-
-Things you can do:
-
-- Unlock a door remotely.
-- Set a temporary unlock window with a custom duration.
-- Enable lockdown or evacuation mode.
-- Receive door events in real time.
-- Trigger or cancel an intercom doorbell.
-- Read visitors, access policies, schedules, holiday groups, and door groups.
-- Inspect recent Access system-log entries and the door-group topology.
-
-## Outputs
+### Outputs
 
 Every node has **two outputs**:
 
-| Output         | When it fires                                                                |
-| -------------- | ---------------------------------------------------------------------------- |
-| **1 — result** | The action completed successfully. The result is available in `msg.payload`. |
-| **2 — error**  | Something went wrong (connection problem, timeout, unsupported action).      |
+| Output | When it fires |
+| --- | --- |
+| **1 — result** | The action succeeded, or an event arrived. The result is in `msg.payload`. |
+| **2 — error** | Something went wrong: console unreachable, timeout, wrong credentials, missing permission, unsupported action. `msg.payload` is `null` and the description is in `msg.error.message`. |
 
-When an error occurs, the node status turns red and the error message comes out of the second output. Connect it to a **debug** node to see what happened, or wire it to any notification logic in your flow.
+When an error occurs the node status turns red. Errors are also passed to **catch** nodes. Connect output 2 to a **debug** node while you build a flow, and later to your notifications.
 
-**Startup and missing readings** — Protect, Access and Network device nodes have an advanced **Emit startup states and undefined payloads** checkbox, disabled by default, including for existing flows. With it disabled, initial state snapshots and missing, null or `undefined` readings are suppressed. Valid `false` and `0` readings still pass through. Enable the checkbox to allow startup snapshots and missing payloads. Protect observables never replay an old value when a fresh reading is unavailable; LPR and event-photo actions continue to emit only actual readings or photos.
+### The output message
 
-**Repeat periodically** — for read actions, you can tick _Emit periodically_ in the node editor to have the node send the result automatically at a fixed interval, without needing an Inject node. The **Presence Detection** node offers a similar **Resend (s)** field: set it above `0` to re-emit the last known presence value on that cadence (even when unchanged). Resent messages carry `msg.eventName = "repeat"` so you can tell them apart from real state changes; leave it at `0` to disable.
+Output 1 messages share the same structure:
 
-## Example Flows
+| Property | Content |
+| --- | --- |
+| `msg.payload` | The result: a value (`true`, a number, a string, a plate), an object, an array, or a Buffer for images. Each action's result is described in the guides. |
+| `msg.topic` | The node name set in the editor. |
+| `msg.deviceName` | The name of the device, door or client the message is about. |
+| `msg.eventName` | What produced the message: an event name (`motion`, `door.unlock`, `joined`…), `request:<action>` for a request, `repeat` for a periodic resend. |
+| `msg.details` | Supporting data: the full device (`msg.details.device`), the original event (`msg.details.raw`), and the node metadata (`msg.details.unifiProtect`, `msg.details.unifiNetwork`, `msg.details.unifiAccess`). |
 
-Import from `examples/`:
+Example, a Protect sensor watching **Contact Open/Closed**:
 
-| Flow file                                                                                    | What it demonstrates                                     |
-| -------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| [examples/unifi-protect-info.json](../examples/unifi-protect-info.json)                         | Read the state of a Protect camera                       |
-| [examples/unifi-protect-sensor-observe.json](../examples/unifi-protect-sensor-observe.json)     | Receive sensor events (motion, temperature, humidity, …) |
-| [examples/unifi-protect-camera-actions.json](../examples/unifi-protect-camera-actions.json)     | Take snapshots, move PTZ, show doorbell messages         |
-| [examples/unifi-access-door-control.json](../examples/unifi-access-door-control.json)           | Door state, remote unlock, temporary lock rule           |
-| [examples/unifi-access-intercom-doorbell.json](../examples/unifi-access-intercom-doorbell.json) | Intercom — receive ring, trigger and cancel doorbell     |
+```json
+{
+  "topic": "Front door",
+  "deviceName": "Front door contact",
+  "eventName": "sensorOpened",
+  "payload": true,
+  "details": {
+    "unifiProtect": { "deviceType": "sensor", "capability": "observe", "observable": "contact", "source": "events" }
+  }
+}
+```
 
-## Notes
+### Startup states and missing readings
 
-- You need valid login credentials for the UniFi application you want to use.
-- Some actions are only available on specific device models.
-- UniFi behavior can vary between application versions.
+The PROTECT, NETWORK and ACCESS nodes have an advanced option, **Emit startup states and undefined payloads**, disabled by default. While it is disabled:
+
+- the state read when the node starts is not emitted, so a deploy does not trigger your automations;
+- readings that are missing, `null` or `undefined` are not emitted.
+
+`false` and `0` are real readings and are always emitted. Enable the option when you want the initial state after a deploy, for example to fill a dashboard. A node never repeats an old value in place of a reading that is not available.
+
+### Emit periodically
+
+Read actions (for example *Read CPU*, *Read Device State*, *Read Alarm State*) have **Emit periodically**: the node runs the action at the chosen interval, without an inject node. It is not offered for event actions or for actions that change something. The **Presence Detection** node has a similar **Resend (s)** field, which resends the last state at a fixed interval with `msg.eventName = "repeat"`.
+
+### Saved selections
+
+Device lists are read live from the console and can be searched. If a saved device is offline or temporarily missing, the editor keeps it and marks it as *saved; currently unavailable* instead of clearing it.
+
+## Example flows
+
+Import them from **Import → Examples → node-red-contrib-unifi-ultimate** in Node-RED, or from the `examples` folder:
+
+| Flow | What it shows |
+| --- | --- |
+| [Guided monitoring](../examples/unifi-guided-monitoring.json) | Event photos, recent detections, door open too long, device offline, Internet and WAN monitoring |
+| [Protect info](../examples/unifi-protect-info.json) | Read the state of a Protect camera |
+| [Protect sensor events](../examples/unifi-protect-sensor-observe.json) | Motion, contact, temperature, humidity and other sensor events |
+| [Protect camera actions](../examples/unifi-protect-camera-actions.json) | Snapshot, PTZ preset, doorbell message |
+| [Protect LPR](../examples/unifi-protect-lpr.json) | License plate recognition with known plates |
+| [Protect alarm state](../examples/unifi-protect-alarm-state.json) | Poll and follow the alarm state |
+| [Access door control](../examples/unifi-access-door-control.json) | Door state, remote unlock, temporary lock rule |
+| [Access intercom doorbell](../examples/unifi-access-intercom-doorbell.json) | Receive a ring, trigger and cancel the doorbell |
+
+After importing, open each node and select your own connection and device.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| **Verify Connection** cannot reach the console | The address and port, and that the Node-RED host can reach the console (same network, firewall, VLAN rules). A UniFi OS Server often uses port `11443`. |
+| Certificate error | Keep **Allow self-signed certificate** enabled. |
+| HTTP 401 | The API key or token is wrong, expired or was deleted. Create a new one. |
+| HTTP 403 | The key or token is valid but lacks the permission for that action. Check the account (Network, Protect) or the token's permissions (Access). |
+| The device list is empty | The key has no access to that application or site, or the application is not installed on that console. |
+| An event action never emits | Check that the event really happens in the UniFi app, choose **All** to see every event of the device, and enable **Emit startup states and undefined payloads** to see the initial state. |
+| LPR, event photos or recent detections fail | The connection needs the optional local account, allowed to view recordings, and the camera must be recording. |
+| A feature works on one console but not another | Some actions depend on the application version or on the device model. The editor shows only the actions the selected device supports. |
+
+Errors in output 2 include the HTTP status and, when the console provides one, its message, in `msg.details.response`. Secrets are removed from these messages.
+
+## Cerebrum Ultimate and KNX AI
+
+When **Cerebrum Ultimate** is installed in the same Node-RED, every UniFi Network connection, Network presence node and UniFi Access connection is published to it automatically, read-only: network devices (online/offline) and clients, read on demand; home/away of the watched devices and clients joining or leaving the watched network; door position and Access events. UniFi Protect cameras are available too. Cerebrum can use them in chat, in its history and as triggers of JavaScript routines, and MCP clients such as Claude can read them through the Cerebrum MCP server. Nothing has to be configured, and nothing can be switched or changed from Cerebrum through this link. See the [Cerebrum Ultimate documentation](https://www.maxsupervibe.com/docs/cerebrum-ultimate/).
+
+When **node-red-contrib-knx-ultimate** is installed, each Protect connection also publishes its cameras to the KNX AI chat: it can take snapshots, follow motion and smart-detection events and, with the optional local account, search recorded events. No extra node or wire is needed.
 
 [npm-version-image]: https://img.shields.io/npm/v/node-red-contrib-unifi-ultimate.svg
 [npm-url]: https://www.npmjs.com/package/node-red-contrib-unifi-ultimate
@@ -237,14 +233,10 @@ Import from `examples/`:
 [flows-image]: https://img.shields.io/badge/Node--RED-Flow%20Library-red
 [flows-url]: https://flows.nodered.org/node/node-red-contrib-unifi-ultimate
 [docs-image]: https://img.shields.io/badge/docs-documents-blue
-[docs-url]: https://github.com/Supergiovane/node-red-contrib-unifi-ultimate#readme
+[docs-url]: https://www.maxsupervibe.com/docs/unifi-ultimate/
 [npm-downloads-month-image]: https://img.shields.io/npm/dm/node-red-contrib-unifi-ultimate.svg
 [npm-downloads-total-image]: https://img.shields.io/npm/dt/node-red-contrib-unifi-ultimate.svg
 [license-image]: https://img.shields.io/badge/license-MIT-green.svg
 [license-url]: https://opensource.org/licenses/MIT
 [youtube-image]: https://img.shields.io/badge/YouTube-Subscribe-red?logo=youtube&logoColor=white
 [youtube-url]: https://youtube.com/playlist?list=PL9Yh1bjbLAYrWKtMlopN0swuQXbdJ8MFJ&si=4MmW1nNTCLrJtEHv
-
-## Cerebrum Ultimate
-
-When **Cerebrum Ultimate** is installed in the same Node-RED, every UniFi Network configuration, UniFi Network presence node and UniFi Access configuration is published to it automatically, read-only: network devices (online/offline) and clients, read on demand; home/away of the watched devices and clients joining or leaving the watched network; door position and Access events. UniFi Protect cameras were already available to Cerebrum. Cerebrum can use them in chat, in its history and as triggers of JavaScript routines, and MCP clients such as Claude can read them through the Cerebrum MCP server. Nothing has to be configured, and nothing can be switched or changed from Cerebrum through this link. Without Cerebrum nothing changes. See the [Cerebrum Ultimate documentation](https://www.maxsupervibe.com/docs/cerebrum-ultimate/).
