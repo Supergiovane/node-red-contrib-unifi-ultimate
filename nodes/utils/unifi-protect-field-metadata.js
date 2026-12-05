@@ -31,11 +31,21 @@ const TYPE_FIELD_METADATA = {
     nvr: {
         armStatus: {
             label: "Alarm Status (Local)",
-            description: "Local Alarm Manager status from armMode.status. Kept as a string, including transitional states; it may differ from an Alarm Hub's armed state.",
+            description: "Local Alarm Manager status from armMode.status. Kept as a string, including transitional states; it may differ from an Alarm Hub's armed state. Not used when the NVR runs UniFi OS's external Alarm Manager.",
+            source: "official"
+        },
+        "featureFlags.useExternalAlarmManager": {
+            label: "Uses External Alarm Manager",
+            description: "True when UniFi OS runs the external Alarm Manager instead of Protect's local one (Protect 7.4 or later).",
             source: "official"
         }
     },
     camera: {
+        videoMode: {
+            label: "Video Mode",
+            description: "Camera video mode: default, highFps, sport, slowShutter, lprReflex, lprNoneReflex or antiFlicker (Protect 7.4 or later). Supported values are in featureFlags.videoModes.",
+            source: "official"
+        },
         isMicEnabled: {
             label: "Microphone Enabled",
             description: "Controls whether the camera microphone is active.",
@@ -324,6 +334,11 @@ const OBSERVABLE_METADATA = {
             label: "Battery Level",
             description: "Current battery percentage reported by the sensor.",
             source: "inferred"
+        },
+        mountedIncorrectly: {
+            label: "Mounted Incorrectly",
+            description: "True when Protect reports that the sensor is mounted incorrectly (isMountedIncorrectly, Protect 7.4 or later).",
+            source: "official"
         }
     },
     light: {

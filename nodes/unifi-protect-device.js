@@ -24,7 +24,7 @@ const {
 } = require("./utils/common-utils");
 const { parseKnownPlates, namePlate, matchesDetection, describeDetection } = require("./utils/unifi-protect-detections");
 const { LICENSE_PLATE_EVENT_TYPES, extractLicensePlates, isLicensePlateEvent } = require("./utils/unifi-protect-lpr");
-const { readAlarmState, matchesDeviceUpdate, mergeDeviceUpdate, buildRequestError } = require("./utils/unifi-protect-alarm");
+const { readAlarmState, usesExternalAlarmManager, matchesDeviceUpdate, mergeDeviceUpdate, buildRequestError } = require("./utils/unifi-protect-alarm");
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 const LPR_FOLLOW_UP_DELAYS_MS = [150, 350, 750, 1500, 3000];
 const LPR_OPEN_EVENT_POLL_MS = 1000;
@@ -136,6 +136,12 @@ module.exports = function(RED) {
 
         if (isLicensePlateObservation() || isPhotoObservation()) node.protectStreams = ["events"];
 
+        // Protect 7.4+: state of UniFi OS's external Alarm Manager profiles,
+        // read from /v1/external/arm-profiles and the /v1/subscribe/updates stream.
+        const isExternalArmObservation = () => node.deviceType === "nvr" && node.capability === "observeExternalArmProfiles";
+        const externalArmProfiles = new Map();
+        if (isExternalArmObservation()) node.protectStreams = ["updates"];
+
         function setNodeStatus(status) {
             if (!status || typeof status !== "object" || Array.isArray(status)) {
                 return;
@@ -246,7 +252,75 @@ module.exports = function(RED) {
             return outputMsg;
         }
 
+        function emitExternalArmProfile(send, profile, source, updateType) {
+            node.currentObservableValue = profile.state;
+            const outputMsg = {
+                payload: profile.state,
+                topic: resolveNodeName(node.name),
+                deviceName: resolveOutputDeviceName(node.currentDevice) || undefined,
+                eventName: "externalArmProfile",
+                armProfileId: profile.id,
+                armProfileTitle: profile.title
+            };
+            attachDetails(outputMsg, {
+                externalArmProfile: profile,
+                unifiProtect: buildBaseMetadata(node.deviceType, node.deviceId, "observeExternalArmProfiles", {
+                    source,
+                    updateType: updateType || ""
+                })
+            });
+            setNodeStatus({ fill: "green", shape: "dot", text: `${profile.title || profile.id}: ${profile.state}` });
+            sendWithPayload(send, outputMsg, node.emitStartupAndUndefined);
+        }
+
+        async function fetchExternalArmProfileStates(capabilityConfig, send, source) {
+            if (typeof node.server.fetchExternalArmProfiles !== "function") {
+                throw new Error("This Protect configuration node cannot read external arm profiles.");
+            }
+            const profiles = await node.server.fetchExternalArmProfiles();
+            if (!node.isObserving && source === "startup") return;
+            const selectedId = String(capabilityConfig.externalArmProfileId || "").trim();
+            externalArmProfiles.clear();
+            profiles.filter((profile) => profile && profile.id && (!selectedId || profile.id === selectedId))
+                .forEach((profile) => externalArmProfiles.set(profile.id, profile));
+            if (selectedId && !externalArmProfiles.has(selectedId)) {
+                throw new Error(`External arm profile ${selectedId} was not found.`);
+            }
+            if (source === "startup" && !node.emitStartupAndUndefined) {
+                setNodeStatus({ fill: "green", shape: "dot", text: `${externalArmProfiles.size} external arm profile(s)` });
+                return;
+            }
+            externalArmProfiles.forEach((profile) => emitExternalArmProfile(send, profile, source, ""));
+            if (externalArmProfiles.size === 0) setNodeStatus({ fill: "yellow", shape: "ring", text: "no external arm profiles" });
+        }
+
+        node.handleProtectModelUpdate = (update) => {
+            try {
+                const item = update && update.item;
+                if (!item || item.modelKey !== "externalArmProfile" || !node.isObserving || !isExternalArmObservation()) return;
+                const selectedId = String(parseCapabilityConfig(node.capabilityConfig).externalArmProfileId || "").trim();
+                if (!item.id || (selectedId && item.id !== selectedId)) return;
+                if (update.type === "remove") {
+                    externalArmProfiles.delete(item.id);
+                    setNodeStatus({ fill: "yellow", shape: "ring", text: "external arm profile removed" });
+                    return;
+                }
+                const profile = mergeDeviceUpdate(externalArmProfiles.get(item.id), item);
+                externalArmProfiles.set(item.id, profile);
+                // A partial update without a state (e.g. a renamed profile)
+                // must not replay the previous state as a new change.
+                if (update.type !== "add" && !Object.prototype.hasOwnProperty.call(item, "state")) return;
+                if (typeof profile.state !== "string") return;
+                emitExternalArmProfile(node.send.bind(node), profile, "updates", update.type || "");
+            } catch (error) {
+            }
+        };
+
         async function fetchDeviceState(deviceType, deviceId, capabilityConfig, send, source) {
+            if (isExternalArmObservation()) {
+                await fetchExternalArmProfileStates(capabilityConfig, send, source);
+                return;
+            }
             const payload = await node.server.fetchDeviceByTypeAndId(deviceType, deviceId);
             node.currentDevice = payload;
 
@@ -265,6 +339,10 @@ module.exports = function(RED) {
             }
 
             const stateMsg = buildObservedStateMessage(deviceType, deviceId, capabilityConfig, payload, source);
+            if (deviceType === "nvr" && resolveConfiguredObservable(capabilityConfig) === "armStatus" && usesExternalAlarmManager(payload)) {
+                setNodeStatus({ fill: "yellow", shape: "ring", text: "external Alarm Manager: use Receive External Alarm Status" });
+                return;
+            }
 
             setNodeStatus({ fill: "green", shape: "dot", text: buildNodeStatus(deviceType, payload) });
             if (source === "startup" && !node.emitStartupAndUndefined) return;
@@ -349,6 +427,9 @@ module.exports = function(RED) {
             decorateOutputMessage(stateMsg, response.payload, `request:${capabilityId}`);
             if (capabilityId === "getAlarmState") {
                 const alarmState = readAlarmState(deviceType, response.payload);
+                if (alarmState === undefined && deviceType === "nvr" && usesExternalAlarmManager(response.payload)) {
+                    throw new Error("This NVR uses UniFi OS's external Alarm Manager, so armMode is not the alarm state. Use Read External Arm Profiles or Receive External Alarm Status.");
+                }
                 if (alarmState === undefined) {
                     throw new Error(`The ${deviceType} response has no supported alarm state. Check the Protect version and alarm mode; missing state does not mean disarmed.`);
                 }
@@ -506,7 +587,7 @@ module.exports = function(RED) {
         node.handleProtectDeviceUpdate = (update) => {
             try {
                 const item = update && update.item;
-                if (!item || !node.isObserving) {
+                if (!item || !node.isObserving || isExternalArmObservation()) {
                     return;
                 }
 
@@ -763,7 +844,7 @@ module.exports = function(RED) {
         node.handleProtectEventUpdate = (update) => {
             try {
                 const item = update && update.item;
-                if (!item || item.modelKey !== "event" || !node.isObserving || item.device !== node.deviceId) {
+                if (!item || item.modelKey !== "event" || !node.isObserving || item.device !== node.deviceId || isExternalArmObservation()) {
                     return;
                 }
 

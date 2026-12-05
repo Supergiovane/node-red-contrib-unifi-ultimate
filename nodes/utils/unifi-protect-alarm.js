@@ -7,9 +7,26 @@ function readAlarmState(deviceType, device) {
         if (value === false || value === "off") return false;
         return undefined;
     }
+    // Protect 7.4+: with UniFi OS's external Alarm Manager, armMode.status is
+    // stale local state. External profiles carry their own state instead.
+    if (deviceType === "nvr" && usesExternalAlarmManager(device)) return undefined;
     const status = device && device.armMode && device.armMode.status;
     return deviceType === "nvr" && typeof status === "string" && status.trim()
         ? status : undefined;
+}
+
+function usesExternalAlarmManager(device) {
+    return Boolean(device && device.featureFlags && device.featureFlags.useExternalAlarmManager === true);
+}
+
+// Protect 7.4+ may send one update for several models, with item.id as an
+// array of IDs. Split it so consumers keep matching a single item.id.
+function expandModelUpdate(update) {
+    const item = update && update.item;
+    if (!item || !Array.isArray(item.id)) return [update];
+    return item.id
+        .filter((id) => typeof id === "string" && id)
+        .map((id) => ({ ...update, item: { ...item, id } }));
 }
 
 function matchesDeviceUpdate(deviceType, deviceId, item, modelKey) {
@@ -49,11 +66,14 @@ function buildRequestError(response, method, path, secrets) {
     if (statusCode === 401) hint = " Check the Protect API key and its validity.";
     if (statusCode === 403) hint = " Check the Protect permissions of the account associated with the API key.";
     if (statusCode === 400 && path.startsWith("/v1/arm-profiles")) {
-        hint = " Arm profile commands require Protect's local Alarm Manager; check the alarm mode and selected profile. A 400 response alone does not identify a permission failure.";
+        hint = " Arm profile commands require Protect's local Alarm Manager; check the alarm mode and selected profile. If the NVR uses UniFi OS's external Alarm Manager, use the external arm profile actions. A 400 response alone does not identify a permission failure.";
+    }
+    if (statusCode === 400 && path.startsWith("/v1/external/arm-profiles")) {
+        hint = " External arm profiles require Protect 7.4 or later with UniFi OS's external Alarm Manager; the console may also need a UniFi OS update.";
     }
     const error = new Error(`UniFi Protect request failed with status ${statusCode}.${hint}${apiMessage ? ` API: ${apiMessage}` : ""}`);
     error.protectResponse = { statusCode, method, path, ...(apiMessage ? { apiMessage } : {}) };
     return error;
 }
 
-module.exports = { readAlarmState, matchesDeviceUpdate, mergeDeviceUpdate, buildRequestError };
+module.exports = { readAlarmState, usesExternalAlarmManager, expandModelUpdate, matchesDeviceUpdate, mergeDeviceUpdate, buildRequestError };

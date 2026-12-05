@@ -152,6 +152,134 @@ const COMMON_CAPABILITIES = [
     }
 ];
 
+// Protect 7.4+: arm profiles of UniFi OS's external Alarm Manager, used when
+// nvr.featureFlags.useExternalAlarmManager is true.
+const EXTERNAL_ARM_PROFILE_ID_PATTERN = /^[0-9A-Za-z-]{1,64}$/;
+const EXTERNAL_ARM_PROFILE_FIELD = {
+    id: "externalArmProfileId",
+    label: "External arm profile",
+    type: "select",
+    placeholder: "Select an external arm profile"
+};
+
+function readExternalArmProfileId(capabilityConfig, required = true) {
+    const externalArmProfileId = String(normalizeObject(capabilityConfig).externalArmProfileId || "").trim();
+    if (!externalArmProfileId) {
+        if (!required) return "";
+        throw new Error("Select an external arm profile before using this action.");
+    }
+    if (!EXTERNAL_ARM_PROFILE_ID_PATTERN.test(externalArmProfileId)) {
+        throw new Error("The external arm profile ID may contain only letters, digits and hyphens.");
+    }
+    return externalArmProfileId;
+}
+
+function readExternalArmProfileBody(inputPayload, requireTitle) {
+    if (!inputPayload || typeof inputPayload !== "object" || Array.isArray(inputPayload)) {
+        throw new Error("msg.payload must be an object with the external arm profile fields (title, activation_delay, deactivation_delay, schedule).");
+    }
+    if (requireTitle && !String(inputPayload.title || "").trim()) {
+        throw new Error("msg.payload.title is required to create an external arm profile.");
+    }
+    return inputPayload;
+}
+
+const EXTERNAL_ARM_PROFILE_CAPABILITIES = [
+    {
+        id: "getExternalArmProfiles",
+        label: "Read External Arm Profiles",
+        description: "Fetch the arm profiles of UniFi OS's external Alarm Manager, each with its state (Protect 7.4 or later).",
+        method: "GET",
+        path: "/v1/external/arm-profiles",
+        mode: "request"
+    },
+    {
+        id: "observeExternalArmProfiles",
+        label: "Receive External Alarm Status",
+        description: "Emit the state of external arm profiles (disarmed, arming, armed, breaching, breached) as it changes (Protect 7.4 or later).",
+        method: "GET",
+        path: "/v1/external/arm-profiles",
+        mode: "observe",
+        opensEventStream: true,
+        editor: {
+            fields: [{
+                ...EXTERNAL_ARM_PROFILE_FIELD,
+                allowEmpty: true,
+                emptyLabel: "All external arm profiles"
+            }]
+        }
+    },
+    {
+        id: "armExternalProfile",
+        label: "Arm External Profile",
+        description: "Arm one profile of UniFi OS's external Alarm Manager (Protect 7.4 or later).",
+        method: "POST",
+        path: "/v1/external/arm-profiles/:externalArmProfileId/actions/arm",
+        mode: "request",
+        parameterNames: ["externalArmProfileId"],
+        ignoreInputPayload: true,
+        editor: { fields: [EXTERNAL_ARM_PROFILE_FIELD] },
+        requestComposer: ({ capabilityConfig }) => ({
+            params: { externalArmProfileId: readExternalArmProfileId(capabilityConfig) }
+        })
+    },
+    {
+        id: "disarmExternalProfile",
+        label: "Disarm External Profile",
+        description: "Disarm one profile of UniFi OS's external Alarm Manager (Protect 7.4 or later).",
+        method: "POST",
+        path: "/v1/external/arm-profiles/:externalArmProfileId/actions/disarm",
+        mode: "request",
+        parameterNames: ["externalArmProfileId"],
+        ignoreInputPayload: true,
+        editor: { fields: [EXTERNAL_ARM_PROFILE_FIELD] },
+        requestComposer: ({ capabilityConfig }) => ({
+            params: { externalArmProfileId: readExternalArmProfileId(capabilityConfig) }
+        })
+    },
+    {
+        id: "createExternalArmProfile",
+        label: "Create External Arm Profile",
+        description: "Create an external arm profile from msg.payload (title, optional activation_delay, deactivation_delay and schedule).",
+        method: "POST",
+        path: "/v1/external/arm-profiles",
+        mode: "request",
+        usesInputPayload: true,
+        requestComposer: ({ inputPayload }) => ({
+            payload: readExternalArmProfileBody(inputPayload, true)
+        })
+    },
+    {
+        id: "updateExternalArmProfile",
+        label: "Update External Arm Profile",
+        description: "Change the selected external arm profile with the fields in msg.payload. Omitted fields stay unchanged; null clears a delay or the schedule.",
+        method: "PATCH",
+        path: "/v1/external/arm-profiles/:externalArmProfileId",
+        mode: "request",
+        parameterNames: ["externalArmProfileId"],
+        usesInputPayload: true,
+        editor: { fields: [EXTERNAL_ARM_PROFILE_FIELD] },
+        requestComposer: ({ capabilityConfig, inputPayload }) => ({
+            params: { externalArmProfileId: readExternalArmProfileId(capabilityConfig) },
+            payload: readExternalArmProfileBody(inputPayload, false)
+        })
+    },
+    {
+        id: "deleteExternalArmProfile",
+        label: "Delete External Arm Profile",
+        description: "Delete the selected external arm profile.",
+        method: "DELETE",
+        path: "/v1/external/arm-profiles/:externalArmProfileId",
+        mode: "request",
+        parameterNames: ["externalArmProfileId"],
+        ignoreInputPayload: true,
+        editor: { fields: [EXTERNAL_ARM_PROFILE_FIELD] },
+        requestComposer: ({ capabilityConfig }) => ({
+            params: { externalArmProfileId: readExternalArmProfileId(capabilityConfig) }
+        })
+    }
+];
+
 const RTSPS_QUALITY_OPTIONS = ["high", "medium", "low", "package"].map((quality) => ({
     value: quality,
     label: quality
@@ -252,6 +380,11 @@ const SENSOR_OBSERVABLE_DEFINITIONS = [
     {
         id: "batteryLevel",
         label: "Battery level",
+        eventTypes: []
+    },
+    {
+        id: "mountedIncorrectly",
+        label: "Mounted incorrectly",
         eventTypes: []
     }
 ];
@@ -779,7 +912,7 @@ const TYPE_CAPABILITIES = {
         createSetPropertyCapability()
     ],
     nvr: [
-        { id: "getAlarmState", label: "Read Alarm State", description: "Read the local Alarm Manager status from the NVR.", method: "GET", pathKind: "detail", mode: "request" },
+        { id: "getAlarmState", label: "Read Alarm State", description: "Read the local Alarm Manager status from the NVR. With UniFi OS's external Alarm Manager, use Read External Arm Profiles.", method: "GET", pathKind: "detail", mode: "request" },
         {
             id: "getApplicationInfo",
             label: "Read Application Info",
@@ -873,7 +1006,8 @@ const TYPE_CAPABILITIES = {
                     params: { triggerId }
                 };
             }
-        }
+        },
+        ...EXTERNAL_ARM_PROFILE_CAPABILITIES
     ],
     bridge: [],
     linkStation: [],
@@ -1095,6 +1229,15 @@ const TYPE_CAPABILITIES = {
                     volume: parseConfiguredInteger(capabilityConfig.volume, 0, 100, 50)
                 }
             })
+        },
+        {
+            id: "stopSpeakerSiren",
+            label: "Stop Speaker Siren",
+            description: "Stop a siren playing on the speaker (Protect 7.4 or later).",
+            method: "POST",
+            path: "/v1/speakers/:id/stop-siren",
+            mode: "request",
+            ignoreInputPayload: true
         }
     ]
 };
@@ -1301,6 +1444,27 @@ async function getCapabilityOptions(deviceType, capabilityId, context) {
         };
     }
 
+    if (deviceType === "nvr" && EXTERNAL_ARM_PROFILE_CAPABILITIES.some((entry) => entry.id === capabilityId)) {
+        let externalArmProfiles = [];
+        let loadError = "";
+        try {
+            externalArmProfiles = context && typeof context.fetchExternalArmProfiles === "function"
+                ? await context.fetchExternalArmProfiles()
+                : [];
+        } catch (error) {
+            loadError = error && error.message ? error.message : String(error);
+        }
+        return {
+            capabilityId,
+            fields: [buildExternalArmProfileField(
+                externalArmProfiles,
+                capability.editor.fields[0],
+                context && context.capabilityConfig,
+                loadError
+            )]
+        };
+    }
+
     if (deviceType === "camera" && capabilityId === "setDoorbellMessage") {
         return buildDoorbellMessageFields(context, capability);
     }
@@ -1446,6 +1610,27 @@ function buildArmProfileField(armProfiles, baseField, capabilityConfig, currentA
         helpText: discoveredProfileCount > 0
             ? "The selected profile is stored in Protect and will be used by Arm Alarm."
             : "No arm profiles were returned. Arm profiles require Protect's local Alarm Manager."
+    };
+}
+
+function buildExternalArmProfileField(externalArmProfiles, baseField, capabilityConfig, loadError) {
+    const options = (Array.isArray(externalArmProfiles) ? externalArmProfiles : []).map((profile) => ({
+        value: String(profile && profile.id ? profile.id : ""),
+        label: `${String((profile && profile.title) || (profile && profile.id) || "External arm profile")}${profile && profile.state ? ` (${profile.state})` : ""}`
+    })).filter((option) => option.value);
+    const discoveredProfileCount = options.length;
+    const configuredId = String(normalizeObject(capabilityConfig).externalArmProfileId || "").trim();
+    if (configuredId && !options.some((option) => option.value === configuredId)) {
+        options.push({ value: configuredId, label: `${configuredId} (saved; currently unavailable)` });
+    }
+
+    return {
+        ...baseField,
+        options,
+        defaultValue: configuredId,
+        helpText: discoveredProfileCount > 0
+            ? "Profiles of UniFi OS's external Alarm Manager."
+            : `No external arm profiles were returned. They require Protect 7.4 or later with UniFi OS's external Alarm Manager.${loadError ? ` ${loadError}` : ""}`
     };
 }
 
@@ -2073,6 +2258,10 @@ function getObservableOptions(deviceType, device, configuredObservable) {
 }
 
 function isObservableSupportedForDevice(deviceType, device, observable) {
+    // Protect 7.4 added sensor.isMountedIncorrectly; hide it on older versions.
+    if (deviceType === "sensor" && observable === "mountedIncorrectly" && device && typeof device === "object") {
+        return Object.prototype.hasOwnProperty.call(device, "isMountedIncorrectly");
+    }
     // Older Protect versions do not report sensor feature flags: keep every
     // observable available unless the sensor explicitly describes its features.
     const featureFlags = deviceType === "sensor" ? getValueAtPath(device, "featureFlags") : undefined;
@@ -2230,7 +2419,8 @@ function resolveSensorObservableState(sensor, observable, fallbackValue) {
             "status.batteryPercentage",
             "stats.battery.percentage",
             "stats.batteryLevel"
-        ])
+        ]),
+        mountedIncorrectly: () => firstDefinedValue(sensor, ["isMountedIncorrectly"])
     };
 
     const rawValue = typeof directValueResolvers[observable] === "function"

@@ -2,7 +2,7 @@
 
 const { registerConnectionCheck } = require("./utils/unifi-connection-check");
 const { actionGuidance } = require("./utils/unifi-action-guidance");
-const { buildRequestError } = require("./utils/unifi-protect-alarm");
+const { buildRequestError, expandModelUpdate } = require("./utils/unifi-protect-alarm");
 const { attachHeartbeat, stopHeartbeat, createReconnectBackoff } = require("./utils/unifi-websocket-resilience");
 
 const {
@@ -179,6 +179,9 @@ function createProtectCameraEventDeduper({
     };
 }
 
+const SOCKET_PROPERTIES = { devices: "wsDevices", events: "wsEvents", updates: "wsUpdates" };
+const UPDATES_STREAM_MODEL_KEYS = ["externalArmProfile"];
+
 module.exports = function(RED) {
     registerConnectionCheck(RED, "protect");
     const knxAiCameraRegistry = getKnxAiCameraRegistry();
@@ -204,6 +207,7 @@ module.exports = function(RED) {
         node.nodeClients = [];
         node.wsDevices = null;
         node.wsEvents = null;
+        node.wsUpdates = null;
         node.reconnectTimer = null;
         node.reconnectBackoff = createReconnectBackoff();
         node.isClosing = false;
@@ -454,6 +458,21 @@ module.exports = function(RED) {
                 : [];
         };
 
+        // Protect 7.4+: profiles of UniFi OS's external Alarm Manager.
+        node.fetchExternalArmProfiles = async () => {
+            const response = await node.apiRequest({
+                path: "/v1/external/arm-profiles",
+                method: "GET"
+            });
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+                throw buildRequestError(response, "GET", "/v1/external/arm-profiles", [node.getApiKey()]);
+            }
+
+            return Array.isArray(response.payload)
+                ? response.payload
+                : [];
+        };
+
         node.fetchCapabilityOptions = async (deviceType, deviceId, capabilityId, capabilityConfig) => {
             const selectedDevice = deviceId
                 ? await node.fetchDeviceByTypeAndId(deviceType, deviceId)
@@ -466,7 +485,8 @@ module.exports = function(RED) {
                 fetchDevice: node.fetchDeviceByTypeAndId,
                 fetchDevices: node.fetchDevices,
                 fetchAssetFiles: node.fetchAssetFiles,
-                fetchArmProfiles: node.fetchArmProfiles
+                fetchArmProfiles: node.fetchArmProfiles,
+                fetchExternalArmProfiles: node.fetchExternalArmProfiles
             });
             return { ...result, requirements: actionGuidance("protect", capabilityId, capabilityConfig, selectedDevice, node.credentials) };
         };
@@ -851,13 +871,30 @@ module.exports = function(RED) {
         node.broadcastDeviceUpdate = (update) => {
             // The config node is the single websocket consumer; individual
             // runtime nodes subscribe through addClient/removeClient.
-            node.nodeClients.forEach((client) => {
-                try {
-                    if (client && typeof client.handleProtectDeviceUpdate === "function") {
-                        client.handleProtectDeviceUpdate(update);
+            expandModelUpdate(update).forEach((singleUpdate) => {
+                node.nodeClients.forEach((client) => {
+                    try {
+                        if (client && typeof client.handleProtectDeviceUpdate === "function") {
+                            client.handleProtectDeviceUpdate(singleUpdate);
+                        }
+                    } catch (error) {
                     }
-                } catch (error) {
-                }
+                });
+            });
+        };
+
+        // Protect 7.4+ /v1/subscribe/updates stream, filtered by model key.
+        // Only clients that ask for the "updates" stream receive it.
+        node.broadcastModelUpdate = (update) => {
+            expandModelUpdate(update).forEach((singleUpdate) => {
+                node.nodeClients.forEach((client) => {
+                    try {
+                        if (client && typeof client.handleProtectModelUpdate === "function") {
+                            client.handleProtectModelUpdate(singleUpdate);
+                        }
+                    } catch (error) {
+                    }
+                });
             });
         };
 
@@ -947,6 +984,10 @@ module.exports = function(RED) {
                         node.wsEvents = null;
                         wasActive = true;
                     }
+                    if (kind === "updates" && node.wsUpdates === ws) {
+                        node.wsUpdates = null;
+                        wasActive = true;
+                    }
                     if (wasActive) node.scheduleReconnect();
                 } catch (error) {
                 }
@@ -959,21 +1000,19 @@ module.exports = function(RED) {
                 }
             });
 
-            if (kind === "devices") {
-                node.wsDevices = ws;
-            } else {
-                node.wsEvents = ws;
-            }
+            node[SOCKET_PROPERTIES[kind]] = ws;
         };
 
         const clientNeedsProtectStream = (client, kind, handlerName) => {
             if (!client || typeof client[handlerName] !== "function") return false;
-            if (!Array.isArray(client.protectStreams)) return true;
+            // Clients without a stream list get the original devices and
+            // events streams; the 7.4 updates stream must be asked for.
+            if (!Array.isArray(client.protectStreams)) return kind !== "updates";
             return client.protectStreams.some((stream) => String(stream || "").trim().toLowerCase() === kind);
         };
 
         node.closeWebSocket = (kind) => {
-            const propertyName = kind === "devices" ? "wsDevices" : "wsEvents";
+            const propertyName = SOCKET_PROPERTIES[kind];
             const socket = node[propertyName];
             if (!socket) return;
             // Clear ownership before close so the close callback knows this was
@@ -1005,6 +1044,15 @@ module.exports = function(RED) {
             } else if (!needsEvents) {
                 node.closeWebSocket("events");
             }
+
+            // Protect 7.4+ stream. Today only external arm profiles need it;
+            // device and event updates keep their own 7.3-compatible streams.
+            const needsUpdates = node.nodeClients.some((client) => clientNeedsProtectStream(client, "updates", "handleProtectModelUpdate"));
+            if (needsUpdates && !node.wsUpdates) {
+                node.attachSocket("updates", `/v1/subscribe/updates?modelKeys=${UPDATES_STREAM_MODEL_KEYS.join(",")}`, node.broadcastModelUpdate);
+            } else if (!needsUpdates) {
+                node.closeWebSocket("updates");
+            }
         };
 
         node.closeWebSockets = () => {
@@ -1015,6 +1063,7 @@ module.exports = function(RED) {
 
             node.closeWebSocket("devices");
             node.closeWebSocket("events");
+            node.closeWebSocket("updates");
         };
 
         node.addClient = (client) => {

@@ -148,9 +148,11 @@ Things you can do:
 - Display a custom message on a doorbell screen.
 - Switch a viewer to a different live feed.
 - Monitor bridges, Link Stations, alarm hubs, key fobs, sirens, relays, and speakers.
-- Play or stop a siren, control relay outputs, and test speaker or siren sound.
+- Play or stop a siren, control relay outputs, test speaker or siren sound, and stop a siren playing on a speaker (Protect 7.4 or later).
+- Know when a sensor is mounted incorrectly: **Sensor → Receive Events → Mounted incorrectly** (Protect 7.4 or later).
 - Read and select Protect Arm Profiles, then arm or disarm the local Alarm Manager from the NVR control.
 - Trigger Alarm Manager alarms by webhook ID from the NVR control.
+- With UniFi OS's external Alarm Manager (Protect 7.4 or later, `nvr.featureFlags.useExternalAlarmManager` is `true`), use the NVR's external arm profile actions: **Read External Arm Profiles**, **Arm External Profile**, **Disarm External Profile**, **Create / Update / Delete External Arm Profile** (fields in `msg.payload`), and **Receive External Alarm Status**, which emits the profile state (`disarmed`, `arming`, `armed`, `breaching`, `breached`) in `msg.payload` as it changes, with `msg.armProfileId`, `msg.armProfileTitle` and the full profile in `msg.details.externalArmProfile`. In this mode the local arm commands and **Read Alarm State** on the NVR do not apply. The console may need a UniFi OS update before external arm profiles are available.
 - Follow ONVIF camera digital inputs and Alarm Hub enclosure tamper.
 - Send point of sale transactions from `msg.payload` to overlay them on camera footage.
 - Poll Alarm Hub armed state or NVR local alarm status with **Read Alarm State**, or follow device updates with **Receive Events → Armed / Alarm status (local)**. These are separate alarm sources; the NVR arm commands require the local Alarm Manager. See [the polling example](../examples/unifi-protect-alarm-state.json).
