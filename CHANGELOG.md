@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.26 Dec 2026
+## 1.1.27 Dec 2026
 
 - **Protect API 7.4:** checked against Protect 7.4.114. The 7.3 API keeps working.
 - **External Alarm Manager:** when the NVR uses UniFi OS's external Alarm Manager, the NVR offers **Read External Arm Profiles**, **Arm External Profile**, **Disarm External Profile**, **Create / Update / Delete External Arm Profile** and **Receive External Alarm Status**, which emits each profile's state (`disarmed`, `arming`, `armed`, `breaching`, `breached`) as it changes, through Protect's new `/v1/subscribe/updates` stream. In this mode **Read Alarm State** on the NVR reports an error instead of the stale local status, and the local alarm observation no longer emits it. The console may need a UniFi OS update before external arm profiles are available.
