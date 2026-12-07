@@ -10,7 +10,7 @@ UniFi Network has four nodes:
 | --- | --- |
 | [**NETWORK**](#network-node) | Read and control a site, a UniFi device (switch, access point, gateway) or a client; monitor devices and the Internet connection. |
 | [**Presence Detection**](#presence-detection) | Know whether a phone or another client is at home, or when clients join and leave a network. |
-| [**Clients Control**](#clients-control) | Switch PoE, or enable and disable switch ports, on a list of ports or clients at once. |
+| [**Clients Control**](#clients-control) | Switch PoE, or enable and disable switch ports, on a list of ports at once. |
 | [**Restart**](#restart) | Restart a list of devices, or power-cycle their PoE ports, at once. |
 
 All of them need a **Unifi Network Config** connection with an API key: see [Credentials and connections](documentation.md). The nodes use the official UniFi Network integration API and, where it lacks a feature (port mapping, PoE and port control, Internet health), the console's local endpoints.
@@ -198,11 +198,15 @@ A new client can take up to about a minute to appear on its network in UniFi, es
 
 The **Clients Control** node switches PoE, or enables and disables the switch port, on a list of targets at once, and returns one summary.
 
-### Build the list
+### Choose the ports
 
-1. Choose **Search by**: **Switch + Port** to pick a switch and port, or **Client** to pick a client: the node finds the switch and port it is connected to.
-2. Select the switch and port, or the client. Port names show what is connected to each port.
-3. Click **Add to list**. Repeat for every target. The same switch and port are added only once; remove a target with ✕.
+1. Choose **Control** (PoE, or Enable/Disable port) and **Action** (see below).
+2. Tick the ports in the **Ports** list. It shows every port of every UniFi switch: with **Control** set to **PoE** only PoE ports are listed, with **Enable/Disable port** all of them.
+   - Type in the field above the list to filter by client, switch or port (`port 5` or `p5`).
+   - **All**, **Selected** and **Not selected** choose which ports are shown.
+   - **Client** shows each port by what is connected to it; **Switch + port** shows it by switch name and port number.
+   - **Select all** and **Unselect all** act on the ports shown: filter first to tick a group at once.
+   - A ticked port that is no longer on the controller, or that is not a PoE port while **Control** is **PoE**, stays in the list marked in red: untick it to remove it.
 
 ### Control and action
 

@@ -9,22 +9,34 @@
         defaults: {
             name: { value: "" },
             server: { value: "", type: "unifi-network-config", required: true },
-            selectionMode: { value: "switchPort", required: true },
+            // selectionMode, clientLookupId, deviceId, deviceName and portIdx
+            // belong to the old single-target picker. They are kept so older
+            // flows still load and migrate into "targets".
+            selectionMode: { value: "switchPort" },
             clientLookupId: { value: "" },
             deviceId: { value: "" },
             deviceName: { value: "" },
             portIdx: { value: 1 },
             controlType: { value: "poe", required: true },
             action: { value: "msgPayload", required: true },
+            listLabel: { value: "client" },
             targets: {
                 value: "[]",
                 validate: function (value) {
                     try {
                         const parsed = JSON.parse(value || "[]");
-                        return Array.isArray(parsed) && parsed.length > 0;
+                        if (Array.isArray(parsed) && parsed.length > 0) {
+                            return true;
+                        }
                     } catch (error) {
                         return false;
                     }
+                    // A node from the old single-target editor has no list
+                    // yet: the runtime migrates its switch and port.
+                    const legacyPort = Number(this.portIdx);
+                    return String(this.deviceId || "").trim() !== ""
+                        && String(this.portIdx === undefined || this.portIdx === null ? "" : this.portIdx).trim() !== ""
+                        && Number.isFinite(legacyPort);
                 }
             }
         },
@@ -37,184 +49,59 @@
             return this.name || "Clients Control";
         },
         oneditsave: function () {
-            // The clients list is persisted through the hidden #node-input-targets
-            // field. Here we only keep the dynamic input-pin visibility in sync:
-            // the streaming power-observation action accepts no input trigger.
+            // The targets are persisted through the hidden #node-input-targets
+            // field. Here we only keep the input pin in sync: the streaming
+            // power-observation action accepts no input trigger.
             const actionValue = String($("#node-input-action").val() || "").trim().toLowerCase();
-            const opensObservation = ["emitpowerconsumption"].includes(actionValue);
-            this.inputs = opensObservation ? 0 : 1;
+            this.inputs = actionValue === "emitpowerconsumption" ? 0 : 1;
         },
         oneditprepare: function () {
             const node = this;
-            const $name = $("#node-input-name");
-            const $deviceName = $("#node-input-deviceName");
             const $server = $("#node-input-server");
-            const $selectionMode = $("#node-input-selectionMode");
-            const $deviceId = $("#node-input-deviceId");
-            const $clientLookupId = $("#node-input-clientLookupId");
-            const $portIdx = $("#node-input-portIdx");
             const $controlType = $("#node-input-controlType");
-            const $controlTypeRow = $("#node-row-controlType");
             const $action = $("#node-input-action");
-            const $refreshDevices = $("#node-input-refreshDevices");
-            const $refreshClients = $("#node-input-refreshClients");
-            const $rowSwitch = $("#node-row-deviceId");
-            const $rowClient = $("#node-row-clientLookupId");
-            const $rowPort = $("#node-row-portIdx");
-            const $selectionModeRow = $selectionMode.closest(".form-row");
-            const $actionRow = $action.closest(".form-row");
-            const $warningRow = $(".unifi-ultimate-warning").closest(".form-row");
-            const $advancedRow = $("#node-row-advanced");
-            const $addTarget = $("#node-input-addTarget");
-            const $addRow = $("#node-row-addTarget");
-            const $pickerBox = $("#node-row-picker");
-            const $targetsRow = $("#node-row-targets");
-            let targetList = [];
-            let suspendChangeHandling = false;
-            let isInitializingEditor = true;
-            let clientTargetsPopulated = false;
-            let clientTargetsLoading = false;
-            let clientsLoadedForServerId = "";
-            let clientsRequestPromise = null;
-            let clientWaitOverlayDepth = 0;
+            const $listLabel = $("#node-input-listLabel");
+            const $targets = $("#node-input-targets");
+            const $filter = $("#unifi-poe-filter");
+            const $list = $("#unifi-poe-list");
+            const $refresh = $("#unifi-poe-refresh");
+
+            // The catalog is every port of every switch, read in one call.
+            // "selected" maps "deviceId|portIdx" to the stored target, so
+            // targets survive even when their switch is not (yet) loaded.
+            let catalog = [];
+            let catalogState = "idle";
+            let catalogError = "";
+            let catalogServerId = "";
+            let request = null;
+            let view = "all";
+            let filterTimer = null;
+            const selected = new Map();
 
             function hasSelection($field) {
                 const value = String($field.val() || "").trim();
                 return value !== "" && value !== "_ADD_";
             }
 
-            function syncProgressiveRows() {
-                const hasServer = hasSelection($server);
-                const mode = getSelectionMode();
-                const hasSwitch = hasSelection($deviceId);
-                const hasPort = hasSelection($portIdx);
-                const hasClient = hasSelection($clientLookupId);
-                // A "current selection" is what the Add button would append; the
-                // action and downstream rows depend on the accumulated list.
-                const hasCurrentSelection = mode === "client" ? hasClient : (hasSwitch && hasPort);
-                const hasList = targetList.length > 0;
-                const hasAction = hasSelection($action);
-
-                $pickerBox.toggle(hasServer);
-                $selectionModeRow.toggle(hasServer);
-                $rowSwitch.toggle(hasServer && mode === "switchPort");
-                $rowPort.toggle(hasServer && mode === "switchPort" && hasSwitch);
-                $rowClient.toggle(hasServer && mode === "client");
-                $addRow.toggle(hasServer && hasCurrentSelection);
-                $targetsRow.toggle(hasServer);
-                $controlTypeRow.toggle(hasServer && hasList);
-                $actionRow.toggle(hasServer && hasList);
-                $warningRow.toggle(hasServer && hasList && hasAction);
-                $advancedRow.toggle(hasServer && hasList && hasAction);
+            function targetKey(deviceId, portIdx) {
+                return String(deviceId) + "|" + String(portIdx);
             }
 
-            function targetKey(target) {
-                return String(target.deviceId) + "|" + String(target.portIdx);
+            function getControlType() {
+                return String($controlType.val() || "poe").trim() === "port" ? "port" : "poe";
             }
 
-            function persistTargets() {
-                $("#node-input-targets").val(JSON.stringify(targetList));
+            function getListLabel() {
+                return String($listLabel.val() || "client") === "port" ? "port" : "client";
             }
 
-            function getCurrentSelectionTarget() {
-                if (getSelectionMode() === "client") {
-                    const $selected = $clientLookupId.find("option:selected");
-                    const deviceId = String($selected.attr("data-attached-device-id") || "").trim();
-                    const portRaw = String($selected.attr("data-attached-port-idx") || "").trim();
-                    const clientId = String($clientLookupId.val() || "").trim();
-                    const portIdx = Number(portRaw);
-                    if (!deviceId || portRaw === "" || !Number.isFinite(portIdx) || !clientId) {
-                        return null;
-                    }
-                    const clientName = String($selected.attr("data-client-name") || "").trim();
-                    const switchName = String($selected.attr("data-attached-device-name") || "Switch").trim();
-                    return {
-                        deviceId: deviceId,
-                        portIdx: portIdx,
-                        clientId: clientId,
-                        name: (clientName || clientId) + " → " + switchName + " p" + portIdx
-                    };
-                }
-
-                const deviceId = String($deviceId.val() || "").trim();
-                const portRaw = String($portIdx.val() || "").trim();
-                const portIdx = Number(portRaw);
-                if (!deviceId || deviceId === "_ADD_" || portRaw === "" || !Number.isFinite(portIdx)) {
-                    return null;
-                }
-                const deviceName = getSelectedDeviceName() || deviceId;
-                return {
-                    deviceId: deviceId,
-                    portIdx: portIdx,
-                    clientId: "",
-                    name: deviceName + " p" + portIdx
-                };
+            function getSelectedActionValue() {
+                return String($action.val() || "msgPayload").trim().toLowerCase();
             }
 
-            function renderTargetList() {
-                const $list = $("#unifi-poe-target-list");
-                $list.empty();
+            // ---- Targets (stored list) -------------------------------------
 
-                if (targetList.length === 0) {
-                    $list.append(
-                        $("<div class='unifi-poe-target-empty'></div>")
-                            .text("No clients added yet. Pick a target above and click \"Add to list\".")
-                    );
-                } else {
-                    targetList.forEach(function (target, index) {
-                        const $row = $("<div class='unifi-poe-target-row'></div>");
-                        $row.append(
-                            $("<span class='unifi-poe-target-name'></span>")
-                                .text(target.name || (target.deviceId + " p" + target.portIdx))
-                        );
-                        $row.append($("<span class='unifi-poe-target-meta'></span>").text("p" + target.portIdx));
-                        const $remove = $("<a href='#' class='unifi-poe-target-remove' title='Remove'><i class='fa fa-times'></i></a>");
-                        $remove.on("click", function (event) {
-                            event.preventDefault();
-                            targetList.splice(index, 1);
-                            renderTargetList();
-                            syncPowerActionAvailability();
-                            refreshSummary();
-                        });
-                        $row.append($remove);
-                        $list.append($row);
-                    });
-                }
-
-                $("#unifi-poe-target-count").text(targetList.length + " selected");
-                persistTargets();
-            }
-
-            function addCurrentTarget() {
-                const target = getCurrentSelectionTarget();
-                if (!target) {
-                    RED.notify("Select a switch port or a client first.", "warning");
-                    return;
-                }
-                if (targetList.some(function (existing) { return targetKey(existing) === targetKey(target); })) {
-                    RED.notify("That port is already in the list.", "info");
-                    return;
-                }
-
-                targetList.push(target);
-                renderTargetList();
-                syncPowerActionAvailability();
-                refreshSummary();
-            }
-
-            function syncPowerActionAvailability() {
-                // The streaming "Emit Power Consumption" action only makes sense
-                // for a single target, so it is disabled for lists of 0 or 2+.
-                const $option = $action.find("option[value='emitPowerConsumption']");
-                const allowed = targetList.length === 1;
-                $option.prop("disabled", !allowed);
-                if (!allowed && getSelectedActionValue() === "emitpowerconsumption") {
-                    $action.val("msgPayload");
-                    refreshActionUi();
-                }
-            }
-
-            function initTargetList() {
+            function readStoredTargets() {
                 let stored = [];
                 try {
                     if (Array.isArray(node.targets)) {
@@ -228,42 +115,33 @@
                 if (!Array.isArray(stored)) {
                     stored = [];
                 }
-
-                const seen = {};
-                targetList = stored.map(function (entry) {
+                stored.forEach(function (entry) {
                     if (!entry || typeof entry !== "object") {
-                        return null;
+                        return;
                     }
                     const deviceId = String(entry.deviceId || "").trim();
                     const portIdx = Number(entry.portIdx);
                     if (!deviceId || !Number.isFinite(portIdx)) {
-                        return null;
+                        return;
                     }
-                    return {
-                        deviceId: deviceId,
-                        portIdx: portIdx,
-                        clientId: String(entry.clientId || "").trim(),
-                        name: String(entry.name || "").trim()
-                    };
-                }).filter(function (entry) {
-                    if (!entry) {
-                        return false;
+                    const key = targetKey(deviceId, portIdx);
+                    if (!selected.has(key)) {
+                        selected.set(key, {
+                            deviceId: deviceId,
+                            portIdx: portIdx,
+                            clientId: String(entry.clientId || "").trim(),
+                            name: String(entry.name || "").trim()
+                        });
                     }
-                    const key = targetKey(entry);
-                    if (seen[key]) {
-                        return false;
-                    }
-                    seen[key] = true;
-                    return true;
                 });
 
-                // Migrate a legacy single-target node into a one-entry list.
-                if (targetList.length === 0) {
+                // Migrate a node from the old single-target editor.
+                if (selected.size === 0) {
                     const legacyDeviceId = String(node.deviceId || "").trim();
                     const legacyPortRaw = String(node.portIdx === undefined || node.portIdx === null ? "" : node.portIdx).trim();
                     const legacyPort = Number(legacyPortRaw);
                     if (legacyDeviceId && legacyPortRaw !== "" && Number.isFinite(legacyPort)) {
-                        targetList.push({
+                        selected.set(targetKey(legacyDeviceId, legacyPort), {
                             deviceId: legacyDeviceId,
                             portIdx: legacyPort,
                             clientId: String(node.clientLookupId || "").trim(),
@@ -271,52 +149,387 @@
                         });
                     }
                 }
-
-                persistTargets();
             }
 
-            function setClientWaitOverlay(visible, message) {
-                const $overlay = $("#node-input-clientWaitOverlay");
-                const $message = $("#node-input-clientWaitMessage");
-                if ($overlay.length === 0) {
+            function persistTargets() {
+                $targets.val(JSON.stringify(Array.from(selected.values())));
+                $targets.trigger("change");
+            }
+
+            function targetFromItem(item) {
+                const clientPart = item.clientNames.length > 0 ? item.clientNames.join(", ") + " → " : "";
+                return {
+                    deviceId: item.deviceId,
+                    portIdx: item.portIdx,
+                    clientId: item.clients.length > 0 ? String(item.clients[0].id || "") : "",
+                    name: clientPart + item.deviceName + " p" + item.portIdx
+                };
+            }
+
+            // ---- Catalog ---------------------------------------------------
+
+            function flattenCatalog(data) {
+                const items = [];
+                (Array.isArray(data) ? data : []).forEach(function (sw) {
+                    const deviceId = String(sw && sw.deviceId || "").trim();
+                    if (!deviceId) {
+                        return;
+                    }
+                    const deviceName = String(sw.deviceName || deviceId);
+                    (Array.isArray(sw.ports) ? sw.ports : []).forEach(function (port) {
+                        const portIdx = Number(port && port.idx);
+                        if (!Number.isFinite(portIdx)) {
+                            return;
+                        }
+                        const clients = Array.isArray(port.connectedClients) ? port.connectedClients : [];
+                        const clientNames = (Array.isArray(port.connectedClientNames) ? port.connectedClientNames : [])
+                            .map(function (name) { return String(name || "").trim(); })
+                            .filter(Boolean);
+                        const portName = String(port.name || "").trim();
+                        items.push({
+                            key: targetKey(deviceId, portIdx),
+                            deviceId: deviceId,
+                            deviceName: deviceName,
+                            portIdx: portIdx,
+                            portName: portName && portName !== "Port " + portIdx ? portName : "",
+                            state: String(port.state || "").trim(),
+                            poeCapable: port.poeCapable === true,
+                            poeEnabled: String(port.poeEnabled || ""),
+                            poePowerW: Number(port.poePowerW),
+                            clients: clients,
+                            clientNames: clientNames
+                        });
+                    });
+                });
+                return items;
+            }
+
+            function loadCatalog(force) {
+                const serverId = String($server.val() || "").trim();
+                if (!hasSelection($server)) {
+                    catalog = [];
+                    catalogState = "idle";
+                    catalogServerId = "";
+                    render();
                     return;
                 }
-
-                if (message) {
-                    $message.text(message);
+                if (!force && catalogServerId === serverId && catalogState === "ready") {
+                    render();
+                    return;
                 }
-
-                $overlay.css("display", visible === true ? "flex" : "none");
-            }
-
-            function withClientWait(message, work) {
-                clientWaitOverlayDepth += 1;
-                setClientWaitOverlay(true, message || "Loading client target...");
-
-                return Promise.resolve()
-                    .then(work)
-                    .finally(function () {
-                        clientWaitOverlayDepth = Math.max(0, clientWaitOverlayDepth - 1);
-                        if (clientWaitOverlayDepth === 0) {
-                            setClientWaitOverlay(false);
+                if (request) {
+                    request.abort();
+                }
+                catalogState = "loading";
+                catalogServerId = serverId;
+                $refresh.find("i").addClass("fa-spin");
+                render();
+                request = $.getJSON("unifiNetwork/switch-ports?serverId=" + encodeURIComponent(serverId))
+                    .done(function (data) {
+                        catalog = flattenCatalog(data);
+                        catalogState = "ready";
+                        render();
+                    })
+                    .fail(function (xhr) {
+                        if (xhr && xhr.statusText === "abort") {
+                            return;
                         }
+                        catalog = [];
+                        catalogState = "error";
+                        catalogError = xhr && xhr.status === 404
+                            ? "Deploy the UniFi Network connection first, then reopen this node."
+                            : (xhr && xhr.responseJSON && xhr.responseJSON.error) || "Unable to read the switch ports.";
+                        render();
+                    })
+                    .always(function () {
+                        request = null;
+                        $refresh.find("i").removeClass("fa-spin");
                     });
             }
 
-            function getSelectedActionValue() {
-                return String($action.val() || node.action || "msgPayload").trim().toLowerCase();
+            // ---- List ------------------------------------------------------
+
+            function isEligible(item) {
+                return getControlType() === "port" || item.poeCapable;
             }
 
-            function getControlType() {
-                return String($controlType.val() || node.controlType || "poe").trim() === "port" ? "port" : "poe";
+            // Every row the list can show: the eligible ports, plus selected
+            // targets that are missing or not valid for the current Control,
+            // so they can still be seen and unselected.
+            function allRows() {
+                const rows = [];
+                const byKey = {};
+                catalog.forEach(function (item) {
+                    byKey[item.key] = item;
+                    if (isEligible(item)) {
+                        rows.push(item);
+                    } else if (selected.has(item.key)) {
+                        rows.push($.extend({}, item, { problem: "Not a PoE port" }));
+                    }
+                });
+                selected.forEach(function (target, key) {
+                    if (byKey[key]) {
+                        return;
+                    }
+                    rows.push({
+                        key: key,
+                        deviceId: target.deviceId,
+                        deviceName: target.name || target.deviceId,
+                        portIdx: target.portIdx,
+                        portName: "",
+                        state: "",
+                        poeCapable: false,
+                        poeEnabled: "",
+                        poePowerW: NaN,
+                        clients: [],
+                        clientNames: [],
+                        stored: true,
+                        problem: catalogState === "ready" ? "Not found on the controller" : ""
+                    });
+                });
+                return rows;
             }
+
+            function rowTitle(item) {
+                if (item.stored) {
+                    return item.deviceName;
+                }
+                const portText = "Port " + item.portIdx + (item.portName ? " (" + item.portName + ")" : "");
+                if (getListLabel() === "port") {
+                    return item.deviceName + " · " + portText;
+                }
+                return item.clientNames.length > 0 ? item.clientNames.join(", ") : "";
+            }
+
+            function rowSubtitle(item) {
+                if (item.stored) {
+                    return "Switch port " + item.portIdx;
+                }
+                const portText = "Port " + item.portIdx + (item.portName ? " (" + item.portName + ")" : "");
+                if (getListLabel() === "port") {
+                    return item.clientNames.join(", ");
+                }
+                return item.deviceName + " · " + portText;
+            }
+
+            // Row tint: "on" when the port is powered (PoE) or up (port
+            // control), "off" when PoE is off or the port is down.
+            function rowStatus(item) {
+                if (item.problem) {
+                    return "problem";
+                }
+                if (item.stored) {
+                    return "";
+                }
+                if (getControlType() === "poe") {
+                    if (item.poeEnabled === "off") {
+                        return "off";
+                    }
+                    if (item.poeEnabled === "on") {
+                        return String(item.state).toUpperCase() === "DOWN" ? "idle" : "on";
+                    }
+                    return "";
+                }
+                const state = String(item.state).toUpperCase();
+                if (state === "UP") {
+                    return "on";
+                }
+                return state ? "off" : "";
+            }
+
+            function rowBadge(item) {
+                if (item.stored) {
+                    return "";
+                }
+                if (getControlType() === "poe" && item.poeCapable) {
+                    const power = Number.isFinite(item.poePowerW) && item.poePowerW > 0
+                        ? " " + (Math.round(item.poePowerW * 10) / 10) + " W"
+                        : "";
+                    return "PoE" + (item.poeEnabled ? " " + item.poeEnabled : "") + power;
+                }
+                return item.state ? item.state.toLowerCase() : "";
+            }
+
+            function sortRows(rows) {
+                const byClient = getListLabel() === "client";
+                return rows.sort(function (a, b) {
+                    if (byClient) {
+                        const aName = a.clientNames.length > 0 ? a.clientNames.join(", ").toLowerCase() : "";
+                        const bName = b.clientNames.length > 0 ? b.clientNames.join(", ").toLowerCase() : "";
+                        // Ports with nothing connected go to the end.
+                        if (!aName !== !bName) {
+                            return aName ? -1 : 1;
+                        }
+                        if (aName !== bName) {
+                            return aName < bName ? -1 : 1;
+                        }
+                    }
+                    const aSwitch = String(a.deviceName).toLowerCase();
+                    const bSwitch = String(b.deviceName).toLowerCase();
+                    if (aSwitch !== bSwitch) {
+                        return aSwitch < bSwitch ? -1 : 1;
+                    }
+                    return a.portIdx - b.portIdx;
+                });
+            }
+
+            function visibleRows() {
+                const search = String($filter.val() || "").trim().toLowerCase();
+                return sortRows(allRows().filter(function (item) {
+                    const isSelected = selected.has(item.key);
+                    if (view === "selected" && !isSelected) {
+                        return false;
+                    }
+                    if (view === "unselected" && isSelected) {
+                        return false;
+                    }
+                    if (!search) {
+                        return true;
+                    }
+                    return [item.deviceName, item.portName, "port " + item.portIdx, "p" + item.portIdx]
+                        .concat(item.clientNames)
+                        .join(" ")
+                        .toLowerCase()
+                        .indexOf(search) !== -1;
+                }));
+            }
+
+            function renderCounts(shownCount) {
+                const total = allRows().length;
+                $("#unifi-poe-counts").text(selected.size + " of " + total + " selected");
+                $("#unifi-poe-matching").text(typeof shownCount === "number" && shownCount !== total
+                    ? "Showing " + shownCount
+                    : "");
+                renderPowerTotal();
+            }
+
+            // Sum of the PoE draw of the selected ports, as read when the
+            // list was loaded. Ports without a reading are counted apart.
+            function renderPowerTotal() {
+                const $total = $("#unifi-poe-power");
+                if (catalogState !== "ready") {
+                    $total.hide();
+                    return;
+                }
+                let watts = 0;
+                let withoutReading = 0;
+                catalog.forEach(function (item) {
+                    if (!selected.has(item.key)) {
+                        return;
+                    }
+                    if (Number.isFinite(item.poePowerW)) {
+                        watts += item.poePowerW;
+                    } else if (item.poeCapable) {
+                        withoutReading += 1;
+                    }
+                });
+                $("#unifi-poe-power-value").text((Math.round(watts * 10) / 10) + " W");
+                $("#unifi-poe-power-note").text(withoutReading > 0
+                    ? "(" + withoutReading + (withoutReading === 1 ? " port" : " ports") + " without a reading)"
+                    : "");
+                $total.show();
+            }
+
+            function setListMessage(text, isError) {
+                $list.empty().append(
+                    $("<div class='unifi-poe-list-message'></div>").toggleClass("error", !!isError).text(text)
+                );
+            }
+
+            function loadingSpinner() {
+                return $("<div class='unifi-poe-loading' role='status' aria-label='Loading switch ports' title='Loading switch ports'></div>")
+                    .append("<span class='unifi-poe-spinner'></span>");
+            }
+
+            function renderList() {
+                if (catalogState === "loading" && selected.size === 0) {
+                    $list.empty().append(loadingSpinner());
+                    renderCounts();
+                    return;
+                }
+                if (catalogState === "error" && selected.size === 0) {
+                    setListMessage(catalogError, true);
+                    renderCounts();
+                    return;
+                }
+
+                const rows = visibleRows();
+                renderCounts(rows.length);
+                $list.empty();
+                if (catalogState === "loading") {
+                    $list.append(loadingSpinner());
+                } else if (catalogState === "error") {
+                    $list.append($("<div class='unifi-poe-list-message error'></div>").text(catalogError));
+                }
+                if (rows.length === 0) {
+                    if (catalogState === "ready") {
+                        $list.append($("<div class='unifi-poe-list-message'></div>").text(
+                            String($filter.val() || "").trim() || view !== "all"
+                                ? "Nothing matches the filter."
+                                : (getControlType() === "poe" ? "No PoE ports found." : "No switch ports found.")
+                        ));
+                    }
+                    return;
+                }
+
+                rows.forEach(function (item) {
+                    const isSelected = selected.has(item.key);
+                    const $row = $("<label class='unifi-poe-row'></label>")
+                        .attr("data-key", item.key)
+                        .toggleClass("is-selected", isSelected)
+                        .addClass(rowStatus(item) ? "status-" + rowStatus(item) : "");
+                    $("<input type='checkbox' class='unifi-poe-select'>").prop("checked", isSelected).appendTo($row);
+                    const $copy = $("<span class='unifi-poe-copy'></span>").appendTo($row);
+                    const title = rowTitle(item);
+                    $("<span class='unifi-poe-title'></span>")
+                        .toggleClass("is-empty", !title)
+                        .text(title || "Nothing connected")
+                        .appendTo($copy);
+                    const baseSubtitle = rowSubtitle(item);
+                    const subtitle = item.problem
+                        ? (baseSubtitle ? baseSubtitle + " — " : "") + item.problem
+                        : baseSubtitle;
+                    if (subtitle) {
+                        $("<span class='unifi-poe-subtitle'></span>")
+                            .toggleClass("is-problem", !!item.problem)
+                            .text(subtitle)
+                            .appendTo($copy);
+                    }
+                    const badge = rowBadge(item);
+                    if (badge) {
+                        $("<span class='unifi-poe-badge'></span>").text(badge).appendTo($row);
+                    }
+                    $row.appendTo($list);
+                });
+            }
+
+            function render() {
+                $("#node-row-targets").toggle(hasSelection($server));
+                renderList();
+            }
+
+            function setView(nextView) {
+                view = nextView;
+                $("[data-poe-view]").each(function () {
+                    $(this).toggleClass("selected", $(this).attr("data-poe-view") === view);
+                });
+                renderList();
+            }
+
+            function syncLabelButtons() {
+                const label = getListLabel();
+                $("[data-poe-label]").each(function () {
+                    $(this).toggleClass("selected", $(this).attr("data-poe-label") === label);
+                });
+            }
+
+            // ---- Control / Action -------------------------------------------
 
             function renderActionOptions() {
                 // The action list depends on the chosen control domain. PoE keeps
                 // its full set; port mode only enables/disables the switch port.
-                const controlType = getControlType();
                 const current = String($action.val() || node.action || "msgPayload").trim();
-                const options = controlType === "port"
+                const options = getControlType() === "port"
                     ? [
                         ["msgPayload", "Port controlled by msg.payload"],
                         ["enable", "Enable port"],
@@ -334,842 +547,142 @@
                 options.forEach(function (option) {
                     $action.append($("<option></option>").val(option[0]).text(option[1]));
                 });
-
                 const hasCurrent = options.some(function (option) { return option[0] === current; });
                 $action.val(hasCurrent ? current : "msgPayload");
             }
 
-            function selectedActionObservesPower() {
-                return ["emitpowerconsumption"].includes(getSelectedActionValue());
-            }
-
-            function selectedActionUsesPayloadControl() {
-                return ["msgpayload", "payload", "poecontrolledbymsgpayload"].includes(getSelectedActionValue());
-            }
-
-            function setSelectAndSearchDisabled($select, disabled) {
-                if (!$select || $select.length === 0) {
-                    return;
+            function syncPowerActionAvailability() {
+                // "Emit Power Consumption" streams the power of one port only.
+                const $option = $action.find("option[value='emitPowerConsumption']");
+                const allowed = selected.size <= 1;
+                $option.prop("disabled", !allowed);
+                if (!allowed && getSelectedActionValue() === "emitpowerconsumption") {
+                    $action.val("msgPayload").trigger("change");
                 }
-                $select.prop("disabled", disabled === true);
-                const selectId = String($select.attr("id") || "").trim();
-                if (!selectId) {
-                    return;
-                }
-                $("#" + selectId + "-search").prop("disabled", disabled === true);
+                $("#unifi-poe-action-tip").toggle(getSelectedActionValue() === "emitpowerconsumption");
             }
 
-            function setButtonDisabled($button, disabled) {
-                if (!$button || $button.length === 0) {
-                    return;
-                }
-                $button.prop("disabled", disabled === true);
-                $button.attr("aria-disabled", disabled === true ? "true" : "false");
-                $button.toggleClass("disabled", disabled === true);
+            function syncRows() {
+                const hasServer = hasSelection($server);
+                $("#node-row-controlType, #node-row-action, #node-row-targets")
+                    .toggle(hasServer);
             }
 
-            function syncEditorInputsFlag() {
-                // Persist dynamic pin visibility: stream-like power observation
-                // modes do not accept input triggers.
-                node.inputs = selectedActionObservesPower() ? 0 : 1;
-            }
+            // ---- Events ----------------------------------------------------
 
-            function requestJson(url) {
-                return new Promise(function (resolve, reject) {
-                    $.getJSON(url, function (data) {
-                        resolve(data);
-                    }).fail(function (xhr) {
-                        reject(xhr);
-                    });
-                });
-            }
-
-            function getConfigNodesByType(configType) {
-                const configs = [];
-                try {
-                    if (RED && RED.nodes) {
-                        // Read config nodes from the current editor workspace to
-                        // auto-bind new POE nodes to an existing Network config.
-                        if (typeof RED.nodes.eachConfig === "function") {
-                            RED.nodes.eachConfig(function (cfg) {
-                                if (cfg && cfg.type === configType) {
-                                    configs.push(cfg);
-                                }
-                            });
-                        } else if (typeof RED.nodes.eachNode === "function") {
-                            RED.nodes.eachNode(function (cfg) {
-                                if (cfg && cfg.type === configType) {
-                                    configs.push(cfg);
-                                }
-                            });
-                        }
-
-                        if (configs.length === 0 && typeof RED.nodes.filterNodes === "function") {
-                            try {
-                                const filtered = RED.nodes.filterNodes({ type: configType });
-                                if (Array.isArray(filtered)) {
-                                    filtered.forEach(function (cfg) {
-                                        configs.push(cfg);
-                                    });
-                                }
-                            } catch (error) {
-                            }
-                        }
+            $list.on("change", ".unifi-poe-select", function () {
+                const key = $(this).closest(".unifi-poe-row").attr("data-key");
+                const item = catalog.find(function (entry) { return entry.key === key; });
+                if (this.checked) {
+                    if (item) {
+                        selected.set(key, targetFromItem(item));
                     }
-                } catch (error) {
+                } else {
+                    selected.delete(key);
                 }
-                return configs;
-            }
-
-            function ensureDefaultServerSelection() {
-                // Only fill the connection automatically when the field is empty.
-                const currentValue = String($server.val() || node.server || "").trim();
-                if (currentValue !== "" && currentValue !== "_ADD_") {
-                    return;
+                $(this).closest(".unifi-poe-row").toggleClass("is-selected", this.checked);
+                persistTargets();
+                syncPowerActionAvailability();
+                if (view !== "all") {
+                    renderList();
+                } else {
+                    renderCounts(visibleRows().length);
                 }
+            });
 
-                const configs = getConfigNodesByType("unifi-network-config");
-                if (!Array.isArray(configs) || configs.length === 0) {
-                    return;
-                }
-
-                const firstConfigId = String(configs[0].id || "").trim();
-                if (!firstConfigId) {
-                    return;
-                }
-
-                $server.val(firstConfigId);
-            }
-
-            function getSelectedServerId() {
-                return String($server.val() || "").trim();
-            }
-
-            function makeSelectSearchable($select, placeholder) {
-                if (!$select || $select.length === 0) {
-                    return;
-                }
-                const selectId = String($select.attr("id") || "").trim();
-                if (!selectId) {
-                    return;
-                }
-
-                const searchId = selectId + "-search";
-                $select.off(".unifiSearchable");
-                $select.removeData("unifi-searchable");
-                $select.removeData("unifi-options-count");
-                $select.show();
-
-                if ($select.is("select[multiple]")) {
-                    return;
-                }
-
-                const $existingSearchInput = $("#" + searchId);
-                if ($existingSearchInput.length > 0) {
-                    try {
-                        if ($existingSearchInput.data("ui-autocomplete")) {
-                            $existingSearchInput.autocomplete("destroy");
+            $("[data-poe-bulk]").on("click", function (event) {
+                event.preventDefault();
+                const selectAll = $(this).attr("data-poe-bulk") === "select";
+                visibleRows().forEach(function (item) {
+                    if (selectAll) {
+                        if (!item.problem && !item.stored) {
+                            selected.set(item.key, targetFromItem(item));
                         }
-                    } catch (error) {
-                    }
-                    $existingSearchInput.off(".unifiSearchable");
-                    $existingSearchInput.remove();
-                }
-
-                const $searchInput = $("<input>")
-                    .attr("id", searchId)
-                    .attr("type", "search")
-                    .attr("autocomplete", "off")
-                    .attr("placeholder", String(placeholder || "Search"))
-                    .addClass("red-ui-input")
-                    .css({
-                        width: $select.css("width") || "100%",
-                        marginBottom: "6px"
-                    });
-                $select.before($searchInput);
-                $select.hide();
-
-                const options = $select.find("option").map(function () {
-                    const $option = $(this);
-                    const optionValue = String($option.val() || "").trim();
-                    const optionText = String($option.text() || "").trim();
-                    return {
-                        value: optionValue,
-                        text: optionText,
-                        isOffline: $option.attr("data-offline") === "true",
-                        isPlaceholder: optionValue === "",
-                        searchable: [
-                            optionText,
-                            String($option.attr("data-device-name") || "").trim(),
-                            String($option.attr("data-client-name") || "").trim(),
-                            optionValue
-                        ].filter(Boolean).join(" ").toLowerCase()
-                    };
-                }).get();
-
-                function findOptionByValue(value) {
-                    return options.find(function (option) {
-                        return String(option.value) === String(value || "").trim();
-                    });
-                }
-
-                function syncInputFromSelect() {
-                    const selectedValue = String($select.val() || "").trim();
-                    const selected = findOptionByValue(selectedValue);
-                    if (selected && !selected.isPlaceholder) {
-                        $searchInput.val(selected.text);
                     } else {
-                        $searchInput.val("");
-                    }
-                }
-
-                function setSelectedValue(value, triggerChange) {
-                    const selected = findOptionByValue(value);
-                    if (selected) {
-                        $select.val(selected.value);
-                    } else {
-                        $select.val("");
-                    }
-                    syncInputFromSelect();
-                    if (triggerChange) {
-                        $select.trigger("change");
-                    }
-                }
-
-                let filterOnKeyUpOnly = false;
-                $searchInput.autocomplete({
-                    minLength: 0,
-                    source: function (request, response) {
-                        const term = filterOnKeyUpOnly
-                            ? String(request && request.term || "").trim().toLowerCase()
-                            : "";
-                        const items = options
-                            .filter(function (option) {
-                                if (option.isPlaceholder) {
-                                    return false;
-                                }
-                                if (!term) {
-                                    return true;
-                                }
-                                return option.searchable.indexOf(term) !== -1;
-                            })
-                            .map(function (option) {
-                                return {
-                                    label: option.text,
-                                    value: option.text,
-                                    optionValue: option.value,
-                                    offline: option.isOffline
-                                };
-                            });
-
-                        if (items.length === 0) {
-                            response([{
-                                label: "No results",
-                                value: "",
-                                optionValue: "",
-                                noSelection: true
-                            }]);
-                            return;
-                        }
-
-                        response(items);
-                    },
-                    select: function (event, ui) {
-                        if (ui.item && ui.item.noSelection) {
-                            event.preventDefault();
-                            return false;
-                        }
-                        if (ui.item) {
-                            // Mark this as an explicit user selection from the list.
-                            $select.data("unifi-user-selection", true);
-                            setSelectedValue(ui.item.optionValue, true);
-                        }
-                        return true;
-                    },
-                    change: function (event, ui) {
-                        if (ui.item) {
-                            return;
-                        }
-                        const typed = String($searchInput.val() || "").trim().toLowerCase();
-                        if (!typed) {
-                            setSelectedValue("", true);
-                            return;
-                        }
-
-                        const exactMatch = options.find(function (option) {
-                            if (option.isPlaceholder) {
-                                return false;
-                            }
-                            return option.text.toLowerCase() === typed || option.value.toLowerCase() === typed;
-                        });
-
-                        if (exactMatch) {
-                            setSelectedValue(exactMatch.value, true);
-                        } else {
-                            syncInputFromSelect();
-                        }
+                        selected.delete(item.key);
                     }
                 });
+                persistTargets();
+                syncPowerActionAvailability();
+                renderList();
+            });
 
-                const autocompleteInstance = $searchInput.autocomplete("instance");
-                if (autocompleteInstance) {
-                    autocompleteInstance._renderItem = function (ul, item) {
-                        const $entry = $("<li>");
-                        const $content = $("<div>").text(item.label);
-                        if (item.offline) {
-                            $content.addClass("unifi-ultimate-offline-option");
-                        }
-                        return $entry.append($content).appendTo(ul);
-                    };
-                }
+            $("[data-poe-view]").on("click", function (event) {
+                event.preventDefault();
+                setView($(this).attr("data-poe-view"));
+            });
 
-                $searchInput.on("keyup.unifiSearchable", function () {
-                    filterOnKeyUpOnly = true;
-                    $(this).autocomplete("search", $(this).val());
-                });
-                $searchInput.on("mouseup.unifiSearchable", function () {
-                    const $input = $(this);
-                    filterOnKeyUpOnly = false;
-                    setTimeout(function () {
-                        $input.autocomplete("search", "");
-                    }, 0);
-                });
+            $("[data-poe-label]").on("click", function (event) {
+                event.preventDefault();
+                $listLabel.val($(this).attr("data-poe-label"));
+                syncLabelButtons();
+                renderList();
+            });
 
-                syncInputFromSelect();
-                $searchInput.prop("disabled", false);
-                $select.data("unifi-searchable", true);
-                $select.data("unifi-options-count", options.length);
-            }
+            $filter.on("input", function () {
+                clearTimeout(filterTimer);
+                filterTimer = setTimeout(renderList, 120);
+            });
 
-            function getSelectedDeviceName() {
-                const $selected = $deviceId.find("option:selected");
-                return String($selected.data("deviceName") || "").trim();
-            }
+            $refresh.on("click", function (event) {
+                event.preventDefault();
+                loadCatalog(true);
+            });
 
-            function getSelectedClientName() {
-                const $selected = $clientLookupId.find("option:selected");
-                return String($selected.data("clientName") || "").trim();
-            }
+            $server.on("change", function () {
+                syncRows();
+                loadCatalog(false);
+            });
 
-            function getSelectionMode() {
-                const mode = String($selectionMode.val() || node.selectionMode || "switchPort").trim();
-                return mode === "client" ? "client" : "switchPort";
-            }
+            $controlType.on("change", function () {
+                renderActionOptions();
+                syncPowerActionAvailability();
+                renderList();
+            });
 
-            function refreshSelectionModeUi() {
-                syncProgressiveRows();
-                updateDerivedTargetFieldsState();
-            }
+            $action.on("change", function () {
+                syncPowerActionAvailability();
+                node.inputs = getSelectedActionValue() === "emitpowerconsumption" ? 0 : 1;
+            });
 
-            function bindLazyClientLookupLoad() {
-                function triggerLazyLoad() {
-                    if (getSelectionMode() !== "client" || clientTargetsLoading) {
-                        return;
-                    }
-                    withClientWait("Loading client targets...", function () {
-                        return loadClients({ showLoading: false });
-                    });
-                }
+            // ---- Init ------------------------------------------------------
 
-                $clientLookupId
-                    .off(".unifiLazyClientLoad")
-                    .on("focus.unifiLazyClientLoad mousedown.unifiLazyClientLoad", triggerLazyLoad);
-
-                $("#node-input-clientLookupId-search")
-                    .off(".unifiLazyClientLoad")
-                    .on("focus.unifiLazyClientLoad mousedown.unifiLazyClientLoad", triggerLazyLoad);
-            }
-
-            function updateDerivedTargetFieldsState() {
-                const isClientMode = getSelectionMode() === "client";
-                const disableDerived = isClientMode && (clientTargetsLoading || !clientTargetsPopulated);
-                setSelectAndSearchDisabled($deviceId, disableDerived);
-                setSelectAndSearchDisabled($portIdx, disableDerived);
-                setButtonDisabled($refreshDevices, disableDerived);
-            }
-
-            function refreshSummary() {
-                const deviceName = getSelectedDeviceName();
-                const clientName = getSelectedClientName();
-                const mode = getSelectionMode();
-                const actionLabel = String($action.find("option:selected").text() || "POE controlled by msg.payload").trim();
-                const portLabel = String($portIdx.val() || "").trim();
-                const powerObserveMode = selectedActionObservesPower();
-
-                let summary = "Choose a switch and a port.";
-                let detail = "This node sends a port action request to UniFi Network.";
-
-                if (deviceName) {
-                    summary = actionLabel + " on " + deviceName + " (port " + (portLabel || "?") + ").";
-                    detail = "Any incoming message triggers the configured action.";
-                }
-                if (mode === "client") {
-                    summary = "Choose a client target.";
-                    detail = "Selecting a client auto-fills switch and port from the attached uplink.";
-                    if (clientName) {
-                        summary = actionLabel + " on " + clientName + " (derived switch/port).";
-                    }
-                }
-
-                if (powerObserveMode) {
-                    const targetLabel = mode === "client"
-                        ? (clientName ? (clientName + " (derived switch/port)") : "selected client target")
-                        : (deviceName ? (deviceName + " (port " + (portLabel || "?") + ")") : "selected switch port");
-
-                    summary = "Emit power consumption for " + targetLabel + ".";
-                    detail = "After deploy/restart, polling starts automatically using the global interval set in Unifi Network Config.";
-                }
-
-                if (selectedActionUsesPayloadControl()) {
-                    detail = "Send msg.payload=true to enable PoE, or msg.payload=false to disable PoE.";
-                }
-                syncProgressiveRows();
-            }
-
-            function refreshActionUi() {
-                syncEditorInputsFlag();
-            }
-
-            function syncNameFromSelection() {
-                const targetName = getSelectionMode() === "client"
-                    ? getSelectedClientName()
-                    : getSelectedDeviceName();
-                if (!targetName) {
+            (function ensureDefaultServerSelection() {
+                // Bind a new node to the first UniFi Network connection.
+                if (hasSelection($server) || String(node.server || "").trim()) {
                     return;
                 }
-
-                const value = "POE " + targetName;
-                $name.val(value);
-            }
-
-            function rememberSelectedTargetName() {
-                const targetName = getSelectionMode() === "client"
-                    ? getSelectedClientName()
-                    : getSelectedDeviceName();
-                if (!targetName) {
-                    return;
-                }
-
-                $deviceName.val(targetName);
-            }
-
-            function renderDevices(items) {
-                const currentValue = String($deviceId.val() || node.deviceId || "").trim();
-                suspendChangeHandling = true;
-                try {
-                    $deviceId.empty();
-                    $deviceId.append($("<option></option>").val("").text("Choose a switch"));
-
-                    (items || []).forEach(function (item) {
-                        const stateSuffix = item.state ? " [" + item.state + "]" : "";
-                        $deviceId.append(
-                            $("<option></option>")
-                                .val(item.id)
-                                .text((item.name || item.id) + stateSuffix)
-                                .attr("data-device-name", item.name || item.id)
-                        );
-                    });
-
-                    if (currentValue && $deviceId.find("option[value='" + currentValue + "']").length > 0) {
-                        $deviceId.val(currentValue);
-                    } else {
-                        $deviceId.val("");
+                let firstId = "";
+                RED.nodes.eachConfig(function (cfg) {
+                    if (!firstId && cfg && cfg.type === "unifi-network-config") {
+                        firstId = cfg.id;
                     }
-                } finally {
-                    suspendChangeHandling = false;
-                }
-
-                makeSelectSearchable($deviceId, "Search switches");
-                rememberSelectedTargetName();
-                refreshSummary();
-            }
-
-            function renderPorts(ports) {
-                const currentValue = String($portIdx.val() || node.portIdx || "").trim();
-                suspendChangeHandling = true;
-                try {
-                    $portIdx.empty();
-
-                    (ports || []).forEach(function (port) {
-                        const idx = String(port.idx);
-                        const poe = port.poeEnabled ? " PoE:" + port.poeEnabled : "";
-                        const powerValue = Number(port.poePowerW);
-                        const roundedPower = Number.isFinite(powerValue)
-                            ? Math.round(powerValue * 1000) / 1000
-                            : NaN;
-                        const power = Number.isFinite(powerValue)
-                            ? " Pwr:" + String(roundedPower) + "W"
-                            : "";
-                        const state = port.state ? " [" + port.state + "]" : "";
-                        const clients = Array.isArray(port.connectedClientNames)
-                            ? port.connectedClientNames.filter(Boolean)
-                            : [];
-                        const clientSuffix = clients.length > 0
-                            ? " -> " + clients.join(", ")
-                            : "";
-                        $portIdx.append(
-                            $("<option></option>")
-                                .val(idx)
-                                .text((port.name || ("Port " + idx)) + state + poe + power + clientSuffix)
-                        );
-                    });
-
-                    if (currentValue && $portIdx.find("option[value='" + currentValue + "']").length > 0) {
-                        $portIdx.val(currentValue);
-                    } else if (ports && ports.length > 0) {
-                        $portIdx.val(String(ports[0].idx));
-                    } else {
-                        $portIdx.append($("<option></option>").val(currentValue || "1").text("Port " + (currentValue || "1")));
-                        $portIdx.val(currentValue || "1");
-                    }
-                } finally {
-                    suspendChangeHandling = false;
-                }
-
-                refreshSummary();
-            }
-
-            function renderClients(items) {
-                const currentValue = String($clientLookupId.val() || node.clientLookupId || "").trim();
-                let renderedTargets = 0;
-                suspendChangeHandling = true;
-                try {
-                    $clientLookupId.empty();
-                    $clientLookupId.append($("<option></option>").val("").text("Choose a client target"));
-
-                    (items || []).forEach(function (item) {
-                        const isOffline = item.offline === true
-                            || item.isOnline === false
-                            || item.online === false
-                            || String(item.state || "").toLowerCase() === "offline";
-                        const stateSuffix = isOffline
-                            ? ""
-                            : (item.state ? " [" + item.state + "]" : "");
-                        const attachment = item.attachment && typeof item.attachment === "object" ? item.attachment : {};
-                        const attachedDeviceName = String(attachment.deviceName || "Switch").trim();
-                        const attachedPortIdx = String(attachment.portIdx !== undefined ? attachment.portIdx : "").trim();
-                        const attachedDeviceId = String(attachment.deviceId || "").trim();
-                        if (!attachedDeviceId || attachedPortIdx === "") {
-                            return;
-                        }
-                        const attachmentSuffix = " -> " + attachedDeviceName + " p" + attachedPortIdx;
-                        const $option = $("<option></option>")
-                            .val(item.id)
-                            .text((item.name || item.id) + stateSuffix + attachmentSuffix)
-                            .attr("data-client-name", item.name || item.id)
-                            .attr("data-attached-device-id", attachedDeviceId)
-                            .attr("data-attached-port-idx", attachedPortIdx)
-                            .attr("data-attached-device-name", attachedDeviceName)
-                            .attr("data-offline", isOffline ? "true" : "false");
-                        if (isOffline) {
-                            $option.css("color", "#94a3b8");
-                        }
-                        $clientLookupId.append($option);
-                        renderedTargets += 1;
-                    });
-
-                    if (currentValue && $clientLookupId.find("option[value='" + currentValue + "']").length > 0) {
-                        $clientLookupId.val(currentValue);
-                    } else {
-                        $clientLookupId.val("");
-                    }
-                } finally {
-                    suspendChangeHandling = false;
-                }
-
-                makeSelectSearchable($clientLookupId, "Search clients");
-                bindLazyClientLookupLoad();
-                clientTargetsLoading = false;
-                clientTargetsPopulated = renderedTargets > 0;
-                clientsLoadedForServerId = getSelectedServerId();
-                updateDerivedTargetFieldsState();
-                rememberSelectedTargetName();
-                refreshSummary();
-            }
-
-            function renderEmptyClientSelection() {
-                // Open with an empty Client picker: restoring a saved client would
-                // trigger a pointless switch/port resolution on every open. The
-                // configured targets already live in the list, and the picker is
-                // only used to add new ones.
-                suspendChangeHandling = true;
-                try {
-                    $clientLookupId.empty();
-                    $clientLookupId.append($("<option></option>").val("").text("Choose a client target"));
-                    $clientLookupId.val("");
-                } finally {
-                    suspendChangeHandling = false;
-                }
-
-                clientTargetsLoading = false;
-                clientTargetsPopulated = false;
-                makeSelectSearchable($clientLookupId, "Search clients");
-                bindLazyClientLookupLoad();
-                updateDerivedTargetFieldsState();
-                refreshSummary();
-            }
-
-            function renderClientsLoading() {
-                clientTargetsLoading = true;
-                clientTargetsPopulated = false;
-                suspendChangeHandling = true;
-                try {
-                    $clientLookupId.empty();
-                    $clientLookupId.append(
-                        $("<option></option>")
-                            .val("")
-                            .text("Loading clients, please wait...")
-                    );
-                    $clientLookupId.val("");
-                } finally {
-                    suspendChangeHandling = false;
-                }
-
-                makeSelectSearchable($clientLookupId, "Loading clients, please wait...");
-                $("#node-input-clientLookupId-search")
-                    .val("Loading clients, please wait...")
-                    .prop("disabled", true);
-                bindLazyClientLookupLoad();
-                updateDerivedTargetFieldsState();
-            }
-
-            function hasOptionValue($select, value) {
-                const normalizedTarget = String(value || "").trim();
-                if (!normalizedTarget) {
-                    return false;
-                }
-
-                return $select.find("option").toArray().some(function (option) {
-                    return String(option.value || "").trim() === normalizedTarget;
                 });
-            }
-
-            function loadPorts() {
-                const serverId = String($server.val() || "").trim();
-                const deviceId = String($deviceId.val() || "").trim();
-                if (!serverId || !deviceId || serverId === "_ADD_") {
-                    renderPorts([]);
-                    return Promise.resolve();
+                if (firstId) {
+                    $server.val(firstId);
                 }
-
-                return requestJson(
-                    "unifiNetwork/device-ports?serverId=" + encodeURIComponent(serverId) +
-                    "&deviceId=" + encodeURIComponent(deviceId)
-                ).then(function (data) {
-                    renderPorts(Array.isArray(data) ? data : []);
-                }).catch(function (xhr) {
-                    renderPorts([]);
-                    const errorText = xhr && xhr.responseJSON && xhr.responseJSON.error ? xhr.responseJSON.error : "Unable to load ports";
-                    RED.notify(errorText, "error");
-                });
-            }
-
-            function loadDevices() {
-                const serverId = String($server.val() || "").trim();
-                if (!serverId || serverId === "_ADD_") {
-                    renderDevices([]);
-                    renderPorts([]);
-                    $refreshDevices.find("i").removeClass("fa-spin");
-                    return Promise.resolve();
-                }
-
-                // Ports depend on the selected switch, so refresh both lists in
-                // one flow whenever the connection changes.
-                $refreshDevices.find("i").addClass("fa-spin");
-                return requestJson("unifiNetwork/devices?serverId=" + encodeURIComponent(serverId) + "&deviceType=device")
-                    .then(function (data) {
-                        renderDevices(Array.isArray(data) ? data : []);
-                        return loadPorts();
-                    })
-                    .catch(function (xhr) {
-                        renderDevices([]);
-                        renderPorts([]);
-                        const errorText = xhr && xhr.responseJSON && xhr.responseJSON.error ? xhr.responseJSON.error : "Unable to load devices";
-                        RED.notify(errorText, "error");
-                    })
-                    .finally(function () {
-                        $refreshDevices.find("i").removeClass("fa-spin");
-                    });
-            }
-
-            function loadClients(options) {
-                const settings = options && typeof options === "object" ? options : {};
-                const forceReload = settings.force === true;
-                const showLoadingState = settings.showLoading !== false;
-                const serverId = getSelectedServerId();
-                if (!serverId || serverId === "_ADD_") {
-                    clientsLoadedForServerId = "";
-                    renderClients([]);
-                    $refreshClients.find("i").removeClass("fa-spin");
-                    return Promise.resolve();
-                }
-
-                if (!forceReload
-                    && !clientTargetsLoading
-                    && clientTargetsPopulated
-                    && clientsLoadedForServerId === serverId) {
-                    return Promise.resolve();
-                }
-
-                if (clientsRequestPromise) {
-                    return clientsRequestPromise;
-                }
-
-                $refreshClients.find("i").addClass("fa-spin");
-                if (showLoadingState) {
-                    renderClientsLoading();
-                }
-
-                clientsRequestPromise = requestJson("unifiNetwork/clients-with-attachment?serverId=" + encodeURIComponent(serverId))
-                    .then(function (data) {
-                        renderClients(Array.isArray(data) ? data : []);
-                    })
-                    .catch(function (xhr) {
-                        clientsLoadedForServerId = "";
-                        renderClients([]);
-                        const errorText = xhr && xhr.responseJSON && xhr.responseJSON.error ? xhr.responseJSON.error : "Unable to load clients";
-                        RED.notify(errorText, "error");
-                    })
-                    .finally(function () {
-                        clientsRequestPromise = null;
-                        $refreshClients.find("i").removeClass("fa-spin");
-                    });
-                return clientsRequestPromise;
-            }
-
-            function loadEditorData(options) {
-                const settings = options && typeof options === "object" ? options : {};
-                const shouldLoadClients = settings.loadClients === true;
-                return loadDevices().then(function () {
-                    if (!shouldLoadClients) {
-                        return;
-                    }
-                    return loadClients({
-                        force: settings.forceClients === true,
-                        showLoading: settings.showClientsLoading !== false
-                    });
-                }).finally(function () {
-                    refreshSummary();
-                });
-            }
+            })();
 
             try {
                 RED.sidebar.show("help");
             } catch (error) {
             }
 
-            $server.on("change", function () {
-                if (suspendChangeHandling || isInitializingEditor) {
-                    return;
-                }
-                clientsLoadedForServerId = "";
-                if (getSelectionMode() === "client") {
-                    withClientWait("Loading client targets...", function () {
-                        return loadEditorData({
-                            loadClients: true,
-                            forceClients: true
-                        });
-                    });
-                } else {
-                    loadEditorData({
-                        loadClients: false,
-                        forceClients: true
-                    });
-                }
-            });
-
-            $deviceId.on("change", function () {
-                if (suspendChangeHandling) {
-                    return;
-                }
-                rememberSelectedTargetName();
-                const isUserSelection = $deviceId.data("unifi-user-selection") === true;
-                $deviceId.removeData("unifi-user-selection");
-                if (isUserSelection) {
-                    syncNameFromSelection();
-                }
-                loadPorts();
-            });
-
-            $portIdx.on("change", refreshSummary);
-            $controlType.on("change", function () {
-                renderActionOptions();
-                syncPowerActionAvailability();
-                refreshActionUi();
-                refreshSummary();
-            });
-            $action.on("change", function () {
-                refreshActionUi();
-                refreshSummary();
-            });
-            $selectionMode.on("change", function () {
-                if (suspendChangeHandling) {
-                    return;
-                }
-                refreshSelectionModeUi();
-                rememberSelectedTargetName();
-                if (getSelectionMode() === "client") {
-                    // Only load the client dropdown so the user can pick one. The
-                    // switch/port for the chosen client lives on the option's
-                    // data-attached-* attributes, so there is nothing to resolve.
-                    withClientWait("Loading client targets...", function () {
-                        return loadClients({ showLoading: false });
-                    });
-                } else {
-                    refreshSummary();
-                }
-            });
-            $clientLookupId.on("change", function () {
-                if (suspendChangeHandling) {
-                    return;
-                }
-                rememberSelectedTargetName();
-                const isUserSelection = $clientLookupId.data("unifi-user-selection") === true;
-                $clientLookupId.removeData("unifi-user-selection");
-                if (isUserSelection) {
-                    syncNameFromSelection();
-                }
-                refreshSummary();
-            });
-
-            $refreshDevices.on("click", function (event) {
-                event.preventDefault();
-                loadDevices();
-            });
-            $refreshClients.on("click", function (event) {
-                event.preventDefault();
-                withClientWait("Loading client targets...", function () {
-                    return loadClients({ force: true });
-                });
-            });
-            $addTarget.on("click", function (event) {
-                event.preventDefault();
-                // The selected client option already carries its switch/port in its
-                // data-attached-* attributes (read by getCurrentSelectionTarget),
-                // so adding never needs a separate switch/port resolution.
-                addCurrentTarget();
-            });
-
-            ensureDefaultServerSelection();
-            $selectionMode.val(String(node.selectionMode || "switchPort"));
-            $controlType.val(String(node.controlType || "poe"));
-            if (!$controlType.val()) {
-                $controlType.val("poe");
+            $controlType.val(String(node.controlType || "poe") === "port" ? "port" : "poe");
+            $listLabel.val(String(node.listLabel || "client") === "port" ? "port" : "client");
+            readStoredTargets();
+            // The old single-target fields now live in "targets": clear them
+            // so a port unticked here is not migrated back by the runtime.
+            if (String(node.deviceId || "").trim()) {
+                $("#node-input-deviceId, #node-input-portIdx, #node-input-clientLookupId, #node-input-deviceName").val("");
             }
+            persistTargets();
             renderActionOptions();
-            makeSelectSearchable($deviceId, "Search switches");
-            renderEmptyClientSelection();
-            initTargetList();
-            renderTargetList();
             syncPowerActionAvailability();
-            refreshSelectionModeUi();
-            refreshActionUi();
-            $refreshDevices.find("i").addClass("fa-spin");
-            loadEditorData({
-                loadClients: false
-            }).finally(function () {
-                isInitializingEditor = false;
-            });
+            syncLabelButtons();
+            setView("all");
+            syncRows();
+            loadCatalog(false);
         }
     });
 </script>
@@ -1184,60 +697,10 @@
             <span>Youtube Tutorials</span>
         </a>
     </div>
-    <div id="node-input-clientWaitOverlay" class="unifi-ultimate-wait-overlay" style="display:none;">
-        <div class="unifi-ultimate-wait-dialog">
-            <div class="unifi-ultimate-wait-spinner"></div>
-            <div id="node-input-clientWaitMessage">Loading client target...</div>
-        </div>
-    </div>
     <div class="form-row">
         <label for="node-input-server"><i class="fa fa-cog"></i> Connection</label>
         <input type="text" id="node-input-server">
     </div>
-    <div id="node-row-picker" class="unifi-poe-picker">
-        <div class="unifi-poe-picker-title"><i class="fa fa-search"></i> Pick a target, then add it</div>
-    <div class="form-row">
-        <label for="node-input-selectionMode"><i class="fa fa-crosshairs"></i> Search by</label>
-        <select id="node-input-selectionMode">
-            <option value="switchPort">Switch + Port</option>
-            <option value="client">Client</option>
-        </select>
-    </div>
-    <div class="form-row" id="node-row-deviceId">
-        <label for="node-input-deviceId"><i class="fa fa-exchange"></i> Switch</label>
-        <select id="node-input-deviceId" style="width:62%;"></select>
-        <a href="#" id="node-input-refreshDevices" class="editor-button" style="margin-left:6px;" title="Refresh switches and ports" aria-label="Refresh switches and ports">
-            <i class="fa fa-refresh"></i>
-        </a>
-    </div>
-    <div class="form-row" id="node-row-clientLookupId">
-        <label for="node-input-clientLookupId"><i class="fa fa-laptop"></i> Client</label>
-        <select id="node-input-clientLookupId" style="width:62%;"></select>
-        <a href="#" id="node-input-refreshClients" class="editor-button" style="margin-left:6px;" title="Refresh clients" aria-label="Refresh clients">
-            <i class="fa fa-refresh"></i>
-        </a>
-    </div>
-    <div class="form-row" id="node-row-portIdx">
-        <label for="node-input-portIdx"><i class="fa fa-plug"></i> Port</label>
-        <select id="node-input-portIdx"></select>
-    </div>
-    <div class="form-row" id="node-row-addTarget">
-        <label>&nbsp;</label>
-        <a href="#" id="node-input-addTarget" class="editor-button" title="Add the selected target to the list">
-            <i class="fa fa-plus"></i> Add to list
-        </a>
-    </div>
-    </div>
-    <div class="form-row" id="node-row-targets">
-        <label style="vertical-align:top;"><i class="fa fa-list"></i> Clients</label>
-        <div class="unifi-poe-targets-panel">
-            <div id="unifi-poe-target-list" class="unifi-poe-target-list"></div>
-            <div class="unifi-poe-target-footer">
-                <span id="unifi-poe-target-count" class="unifi-poe-target-count">0 selected</span>
-            </div>
-        </div>
-    </div>
-    <input type="hidden" id="node-input-targets">
     <div class="form-row" id="node-row-controlType">
         <label for="node-input-controlType"><i class="fa fa-sliders"></i> Control</label>
         <select id="node-input-controlType">
@@ -1247,114 +710,253 @@
     </div>
     <div class="form-row" id="node-row-action">
         <label for="node-input-action"><i class="fa fa-power-off"></i> Action</label>
-        <select id="node-input-action">
-            <option value="msgPayload">POE controlled by msg.payload</option>
-            <option value="enable">Enable PoE</option>
-            <option value="disable">Disable PoE</option>
-            <option value="cycle">Power Cycle</option>
-            <option value="emitPowerConsumption">Emit Power Consumption</option>
-        </select>
+        <select id="node-input-action"></select>
+        <div id="unifi-poe-action-tip" class="form-tips" style="display:none; margin-top:6px;">Works on one port only.</div>
     </div>
+    <div class="form-row" id="node-row-targets">
+        <label><i class="fa fa-list"></i> Ports</label>
+        <div class="unifi-poe-picker">
+            <div class="unifi-poe-toolbar">
+                <input type="text" id="unifi-poe-filter" class="unifi-poe-filter" autocomplete="off" placeholder="Filter by client, switch or port">
+                <span class="unifi-poe-summary"><span id="unifi-poe-counts"></span> <span id="unifi-poe-matching" class="unifi-poe-matching"></span></span>
+                <a href="#" id="unifi-poe-refresh" class="red-ui-button" title="Reload switch ports" aria-label="Reload switch ports"><i class="fa fa-refresh"></i></a>
+            </div>
+            <div class="unifi-poe-toolbar unifi-poe-buttons">
+                <span class="button-group">
+                    <button type="button" class="red-ui-button toggle" data-poe-view="all">All</button><button type="button" class="red-ui-button toggle" data-poe-view="selected">Selected</button><button type="button" class="red-ui-button toggle" data-poe-view="unselected">Not selected</button>
+                </span>
+                <span class="button-group" title="Show each port by the client connected to it, or by switch and port">
+                    <button type="button" class="red-ui-button toggle" data-poe-label="client"><i class="fa fa-laptop"></i> Client</button><button type="button" class="red-ui-button toggle" data-poe-label="port"><i class="fa fa-exchange"></i> Switch + port</button>
+                </span>
+                <span class="button-group">
+                    <button type="button" class="red-ui-button" data-poe-bulk="select" title="Select the ports shown"><i class="fa fa-check-square-o"></i> Select all</button><button type="button" class="red-ui-button" data-poe-bulk="deselect" title="Unselect the ports shown"><i class="fa fa-square-o"></i> Unselect all</button>
+                </span>
+            </div>
+            <div id="unifi-poe-list" class="unifi-poe-list"></div>
+            <div id="unifi-poe-power" class="unifi-poe-power" style="display:none;">
+                <i class="fa fa-bolt"></i> PoE power of the selected ports: <strong id="unifi-poe-power-value">0 W</strong>
+                <span id="unifi-poe-power-note" class="unifi-poe-power-note"></span>
+            </div>
+        </div>
+    </div>
+    <input type="hidden" id="node-input-targets">
+    <input type="hidden" id="node-input-listLabel">
+    <input type="hidden" id="node-input-deviceId">
+    <input type="hidden" id="node-input-portIdx">
+    <input type="hidden" id="node-input-clientLookupId">
+    <input type="hidden" id="node-input-deviceName">
     <div class="form-row">
-        <div class="unifi-ultimate-card unifi-ultimate-warning">
-            <strong>These actions can disconnect devices.</strong>
-            <div>Disabling PoE, power-cycling, or disabling the port cuts power and/or traffic to whatever is attached. Use them only when you are sure the selected ports are correct.</div>
-        </div>
-    </div>
-    <div id="node-row-advanced" class="unifi-ultimate-advanced">
-        <div class="form-row">
-            <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
-            <input type="text" id="node-input-name" placeholder="Node name">
-        </div>
-        <input type="hidden" id="node-input-deviceName">
+        <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+        <input type="text" id="node-input-name" placeholder="Clients Control">
     </div>
 </script>
 
 <style>
     .unifi-poe-picker {
-        background: var(--red-ui-secondary-background, #f7f9fb);
-        border: 1px solid var(--red-ui-secondary-border-color, #d9d9d9);
-        border-left: 3px solid #5b9bd5;
-        border-radius: 6px;
-        padding: 10px 12px 2px;
-        margin-bottom: 14px;
+        display: block;
+        max-width: 660px;
+        margin-top: 6px;
     }
 
-    .unifi-poe-picker-title {
-        font-size: 0.78em;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-        opacity: 0.65;
+    .unifi-poe-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 6px;
+    }
+
+    .unifi-poe-toolbar .unifi-poe-filter {
+        flex: 1 1 auto;
+        width: auto !important;
+        margin: 0;
+    }
+
+    .unifi-poe-toolbar .button-group {
+        display: inline-flex;
+    }
+
+    .unifi-poe-buttons {
+        justify-content: space-between;
         margin-bottom: 8px;
     }
 
-    .unifi-poe-targets-panel {
-        display: inline-block;
-        width: 70%;
-        vertical-align: top;
+    .unifi-poe-buttons .red-ui-button {
+        height: 30px;
+        line-height: 28px;
+        padding: 0 12px;
+        font-size: 13px;
     }
 
-    .unifi-poe-target-list {
-        max-height: 160px;
-        overflow-y: auto;
-        border: 1px solid var(--red-ui-form-input-border-color, #ccc);
-        border-radius: 4px;
-        padding: 4px 6px;
-        background: var(--red-ui-form-input-background, #fff);
-    }
-
-    #unifi-poe-target-list .unifi-poe-target-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 3px 2px;
-    }
-
-    #unifi-poe-target-list .unifi-poe-target-name {
-        flex: 1 1 auto;
-        overflow: hidden;
-        text-overflow: ellipsis;
+    .unifi-poe-summary {
+        flex: 0 0 auto;
+        color: var(--red-ui-secondary-text-color, #777);
+        font-size: 12px;
         white-space: nowrap;
     }
 
-    #unifi-poe-target-list .unifi-poe-target-meta {
-        flex: 0 0 auto;
-        opacity: 0.6;
-        font-size: 0.85em;
-    }
-
-    #unifi-poe-target-list .unifi-poe-target-remove {
-        flex: 0 0 auto;
-        color: var(--red-ui-text-color-error, #b30000);
-        text-decoration: none;
-    }
-
-    .unifi-poe-target-empty {
-        opacity: 0.6;
-        padding: 6px 2px;
-    }
-
-    .unifi-poe-target-footer {
-        display: flex;
-        justify-content: flex-end;
-        margin-top: 4px;
-        font-size: 0.85em;
+    .unifi-poe-matching {
+        margin-left: 4px;
         opacity: 0.8;
+    }
+
+    .unifi-poe-list {
+        max-height: 340px;
+        overflow-y: auto;
+        border: 1px solid var(--red-ui-form-input-border-color, #ddd);
+        border-radius: 4px;
+        background: var(--red-ui-form-input-background, #fff);
+    }
+
+    #unifi-poe-list .unifi-poe-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: auto;
+        margin: 0;
+        padding: 5px 8px 5px 5px;
+        border-left: 3px solid transparent;
+        font-size: 12px;
+        cursor: pointer;
+    }
+
+    #unifi-poe-list .unifi-poe-row + .unifi-poe-row {
+        border-top: 1px solid var(--red-ui-secondary-border-color, #eee);
+    }
+
+    /* Light tints that work on both light and dark editor themes. */
+    #unifi-poe-list .unifi-poe-row.status-on {
+        background: rgba(46, 160, 67, 0.09);
+    }
+
+    #unifi-poe-list .unifi-poe-row.status-idle {
+        background: rgba(214, 160, 40, 0.10);
+    }
+
+    #unifi-poe-list .unifi-poe-row.status-off {
+        background: rgba(128, 128, 128, 0.12);
+    }
+
+    #unifi-poe-list .unifi-poe-row.status-problem {
+        background: rgba(214, 97, 95, 0.10);
+    }
+
+    #unifi-poe-list .unifi-poe-row.status-on .unifi-poe-badge {
+        color: #2e8b47;
+    }
+
+    #unifi-poe-list .unifi-poe-row.status-idle .unifi-poe-badge {
+        color: #b07d12;
+    }
+
+    #unifi-poe-list .unifi-poe-row:hover {
+        filter: brightness(0.97);
+    }
+
+    #unifi-poe-list .unifi-poe-row.is-selected {
+        border-left-color: var(--red-ui-text-color-link, #3b84c4);
+    }
+
+    #unifi-poe-list .unifi-poe-row.is-selected .unifi-poe-title {
+        font-weight: 600;
+    }
+
+    #unifi-poe-list .unifi-poe-row input[type="checkbox"] {
+        flex: 0 0 auto;
+        width: auto;
+        margin: 0;
+    }
+
+    .unifi-poe-copy {
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+    }
+
+    .unifi-poe-title {
+        overflow-wrap: anywhere;
+    }
+
+    .unifi-poe-title.is-empty {
+        font-style: italic;
+        color: var(--red-ui-secondary-text-color, #777);
+    }
+
+    .unifi-poe-subtitle {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 11px;
+        color: var(--red-ui-secondary-text-color, #777);
+    }
+
+    .unifi-poe-subtitle.is-problem {
+        color: var(--red-ui-text-color-error, #d6615f);
+    }
+
+    .unifi-poe-badge {
+        flex: 0 0 auto;
+        font-size: 11px;
+        color: var(--red-ui-secondary-text-color, #777);
+    }
+
+    .unifi-poe-power {
+        margin-top: 6px;
+        font-size: 12px;
+        color: var(--red-ui-secondary-text-color, #777);
+    }
+
+    .unifi-poe-power strong {
+        color: var(--red-ui-primary-text-color, #555);
+    }
+
+    .unifi-poe-power-note {
+        margin-left: 4px;
+        opacity: 0.8;
+    }
+
+    .unifi-poe-loading {
+        display: flex;
+        justify-content: center;
+        padding: 18px 0;
+    }
+
+    /* A thin ring with a blue arc, like the UniFi console loaders. */
+    .unifi-poe-spinner {
+        width: 28px;
+        height: 28px;
+        box-sizing: border-box;
+        border: 3px solid rgba(0, 111, 255, 0.15);
+        border-top-color: #006fff;
+        border-radius: 50%;
+        animation: unifi-poe-spin 0.9s cubic-bezier(0.55, 0.15, 0.45, 0.85) infinite;
+    }
+
+    @keyframes unifi-poe-spin {
+        to {
+            transform: rotate(360deg);
+        }
+    }
+
+    .unifi-poe-list-message {
+        padding: 8px;
+        font-size: 12px;
+        color: var(--red-ui-secondary-text-color, #777);
+    }
+
+    .unifi-poe-list-message.error {
+        color: var(--red-ui-text-color-error, #d6615f);
     }
 </style>
 
 <script type="text/html" data-help-name="unifi-network-control-poe">
     <p><a href="https://youtube.com/playlist?list=PL9Yh1bjbLAYrWKtMlopN0swuQXbdJ8MFJ&si=4MmW1nNTCLrJtEHv" target="_blank" rel="noopener noreferrer"><img src="resources/node-red-contrib-unifi-ultimate/logos/youtube-icon.svg" alt="YouTube" width="24" height="18" style="vertical-align:text-bottom; margin-right:6px;">Youtube Tutorials</a></p>
 
-    <p>Controls PoE, or enables/disables the whole switch port, on a list of UniFi switch ports. Build the list by picking a target (a switch port, or a client whose uplink switch/port is resolved automatically) and clicking <b>Add to list</b>. When triggered, the configured action runs on every target in the list and a single summary message is emitted.</p>
+    <p>Controls PoE, or enables/disables the whole switch port, on a list of UniFi switch ports. Choose <b>Control</b> and <b>Action</b>, then tick the ports in the list. When triggered, the action runs on every ticked port and a single summary message is emitted.</p>
 
     <h3>Configuration</h3>
     <p><b>Connection</b> selects the shared UniFi Network config node.</p>
-    <p><b>Search by</b> chooses how to pick a target before adding it: select <code>Switch + Port</code> directly, or select a <code>Client</code> and let the node fill in the connected switch and port.</p>
-    <p><b>Switch</b> selects the adopted UniFi switch. The selector is searchable.</p>
-    <p><b>Client</b> lists clients with known switch and port mapping. The selector is searchable and shows the user-defined client name (e.g. "iPhone di Massimo") when set, otherwise the device hostname.</p>
-    <p><b>Port</b> selects the physical port index. Port labels include connected clients or downstream UniFi devices when available.</p>
-    <p><b>Add to list</b> appends the currently selected target (switch port or resolved client) to the <b>Clients</b> list. Duplicates (same switch and port) are ignored. Remove a target with the ✕ button next to it.</p>
     <p><b>Control</b> chooses what is controlled on each target port:</p>
     <ul>
         <li><code>PoE</code> — controls Power-over-Ethernet on the port (the attached device keeps its link but loses/gains power).</li>
@@ -1365,9 +967,19 @@
         <li><b>PoE:</b> <code>POE controlled by msg.payload</code> (<code>true</code> enables, <code>false</code> disables), <code>Enable PoE</code>, <code>Disable PoE</code>, <code>Power Cycle</code>, and <code>Emit Power Consumption</code> (single target only).</li>
         <li><b>Enable/Disable port:</b> <code>Port controlled by msg.payload</code> (<code>true</code> enables the port, <code>false</code> disables it), <code>Enable port</code>, and <code>Disable port</code>.</li>
     </ul>
+    <p><b>Ports</b> lists every port of every UniFi switch (and gateway with switch ports), read when the editor opens. With <b>Control</b> set to <code>PoE</code> only PoE-capable ports are listed; with <code>Enable/Disable port</code> all ports are listed.</p>
+    <ul>
+        <li>The text field filters by client name, switch name or port (for example <code>port 5</code> or <code>p5</code>).</li>
+        <li><b>All</b> / <b>Selected</b> / <b>Not selected</b> choose which ports are shown.</li>
+        <li><b>Client</b> shows each port by the client or UniFi device connected to it; <b>Switch + port</b> shows it by switch name and port number.</li>
+        <li><b>Select all</b> and <b>Unselect all</b> act on the ports currently shown, so filter first to tick a group.</li>
+        <li>The <i class="fa fa-refresh"></i> button reads the ports again from the controller.</li>
+        <li>Below the list, <b>PoE power of the selected ports</b> adds up the PoE draw of the ticked ports, as read when the list was loaded.</li>
+        <li>A ticked port that is no longer on the controller, or that is not PoE-capable while <b>Control</b> is <code>PoE</code>, stays in the list marked in red: untick it to remove it.</li>
+    </ul>
     <p><b>Power poll interval</b> for emit action is configured globally in <code>Unifi Network Config</code>. This node does not run its own timer.</p>
     <p>Request timeout is handled automatically by the node.</p>
-    <p><b>Name</b> is the node name shown in the editor and is updated only when you manually select a different switch or client target.</p>
+    <p><b>Name</b> is the node name shown in the editor.</p>
 
     <h3>Input</h3>
     <ul>

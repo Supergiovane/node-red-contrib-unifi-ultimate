@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.28 Dec 2026
+
+- **Clients Control editor:** choose **Control** and **Action** first, then tick the ports in one list of every switch port, instead of picking a switch, port or client and adding it to the list. With **PoE** the list shows only PoE ports. The list can be filtered by text, shown by client or by switch and port, limited to the selected or not selected ports, and has **Select all** / **Unselect all**. Each port is lightly colored by its state (on, idle, off, problem), a spinner shows while the ports load, and the PoE power of the selected ports is summed under the list. Existing nodes keep their ports; nodes saved with a single port no longer show as invalid in the editor.
+
 ## 1.1.27 Dec 2026
 
 - **Protect API 7.4:** checked against Protect 7.4.114. The 7.3 API keeps working.

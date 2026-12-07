@@ -1222,6 +1222,11 @@ module.exports = function(RED) {
                     const poe = normalized.poe && typeof normalized.poe === "object" ? normalized.poe : {};
                     const poeEnabled = poe.enabled;
                     const poePowerW = extractPortPoePowerWatts(normalized, poe);
+                    // The official API adds the optional "poe" object only to
+                    // PoE-capable ports; the legacy port_table uses port_poe/poe_caps.
+                    const poeCapable = Object.keys(poe).length > 0
+                        || normalized.port_poe === true
+                        || Number(normalized.poe_caps) > 0;
 
                     return {
                         idx,
@@ -1234,6 +1239,7 @@ module.exports = function(RED) {
                                 ? "off"
                                 : "",
                         poePowerW,
+                        poeCapable,
                         connectedClientNames: extractPortClientNamesFromRawPort(normalized)
                     };
                 })
@@ -2022,7 +2028,19 @@ module.exports = function(RED) {
             };
         };
 
-        node.fetchDevicePorts = async (deviceId) => {
+        // "shared" lets a caller reading many switches in one go reuse the
+        // site-wide client and legacy lookups instead of repeating them per switch.
+        function sharedLookup(shared, key, factory) {
+            if (!shared) {
+                return factory();
+            }
+            if (!shared[key]) {
+                shared[key] = factory();
+            }
+            return shared[key];
+        }
+
+        node.fetchDevicePorts = async (deviceId, shared) => {
             const device = await node.fetchDeviceByTypeAndId("device", deviceId);
             const ports = extractDevicePorts(device);
             if (!Array.isArray(ports) || ports.length === 0) {
@@ -2050,13 +2068,14 @@ module.exports = function(RED) {
 
             let clients = [];
             try {
-                clients = await node.fetchDevices("client");
+                clients = await sharedLookup(shared, "clients", () => node.fetchDevices("client"));
             } catch (error) {
                 clients = [];
             }
 
             const clientsByPortIdx = new Map();
             const legacyPortPowerByIdx = new Map();
+            const legacyPoeCapableIdx = new Set();
             function matchesSelectedDevice(attachment) {
                 if (!attachment || attachment.siteId !== scopedDevice.siteId) {
                     return false;
@@ -2122,7 +2141,8 @@ module.exports = function(RED) {
                 }
 
                 try {
-                    const detailedClient = await node.fetchDeviceByTypeAndId("client", scopedClientId);
+                    const detailedClient = await sharedLookup(shared, "client:" + scopedClientId,
+                        () => node.fetchDeviceByTypeAndId("client", scopedClientId));
                     const detailedAttachment = resolveClientUplinkAttachment(detailedClient, scopedClientId);
                     if (detailedAttachment) {
                         addClientToPort(detailedClient || client, scopedClientId, detailedAttachment);
@@ -2132,7 +2152,8 @@ module.exports = function(RED) {
             }));
 
             try {
-                const legacyClients = await fetchLegacyClients(scopedDevice.siteId);
+                const legacyClients = await sharedLookup(shared, "legacyClients:" + scopedDevice.siteId,
+                    () => fetchLegacyClients(scopedDevice.siteId));
                 legacyClients.forEach((legacyClient) => {
                     const attachment = resolveLegacyClientAttachment(legacyClient, scopedDevice.siteId);
                     if (!attachment) {
@@ -2145,7 +2166,8 @@ module.exports = function(RED) {
             }
 
             try {
-                const legacyDevices = await fetchLegacyDevices(scopedDevice.siteId);
+                const legacyDevices = await sharedLookup(shared, "legacyDevices:" + scopedDevice.siteId,
+                    () => fetchLegacyDevices(scopedDevice.siteId));
                 const legacyDeviceNamesByMac = new Map();
                 legacyDevices.forEach((legacyDevice) => {
                     const mac = normalizeIdentifierKey(legacyDevice && legacyDevice.mac);
@@ -2191,6 +2213,9 @@ module.exports = function(RED) {
                     const powerW = extractLegacyPortPoePowerWatts(legacyPort);
                     if (Number.isFinite(powerW)) {
                         legacyPortPowerByIdx.set(idx, powerW);
+                    }
+                    if (legacyPort && (legacyPort.port_poe === true || Number(legacyPort.poe_caps) > 0)) {
+                        legacyPoeCapableIdx.add(idx);
                     }
                 });
 
@@ -2273,11 +2298,67 @@ module.exports = function(RED) {
                     poePowerW: Number.isFinite(mergedPowerW)
                         ? Math.round(mergedPowerW * 1000) / 1000
                         : undefined,
+                    poeCapable: port.poeCapable === true || legacyPoeCapableIdx.has(port.idx),
                     connectedClients,
                     connectedClientNames,
                     connectedClientCount: connectedClients.length
                 };
             });
+        };
+
+        // Every port of every switch, for the editor's target list. Devices are
+        // read in parallel and share one set of client/legacy lookups.
+        node.fetchSwitchPortCatalog = async () => {
+            const devices = await node.fetchDevices("device");
+            const shared = {};
+            // Only devices that switch traffic (switches and gateways with
+            // ports): access points are skipped. The official list reports
+            // "features", the legacy one a device "type".
+            function canSwitch(device) {
+                const features = device && device.features;
+                if (Array.isArray(features)) {
+                    return features.some((feature) => String(feature).toLowerCase() === "switching");
+                }
+                const legacyType = String(device && device.type || "").toLowerCase();
+                return legacyType !== "uap";
+            }
+            const switches = await Promise.all(devices.filter(canSwitch).map(async (device) => {
+                const summary = summarizeDevice("device", device);
+                if (!summary.id) {
+                    return null;
+                }
+                let ports = [];
+                try {
+                    ports = await node.fetchDevicePorts(summary.id, shared);
+                } catch (error) {
+                    ports = [];
+                }
+                if (!Array.isArray(ports) || ports.length === 0) {
+                    return null;
+                }
+                return {
+                    deviceId: summary.id,
+                    deviceName: summary.name,
+                    model: summary.state,
+                    siteName: summary.siteName,
+                    ports: ports.map((port) => ({
+                        idx: port.idx,
+                        name: port.name,
+                        state: port.state,
+                        poeCapable: port.poeCapable === true,
+                        poeEnabled: port.poeEnabled,
+                        poePowerW: port.poePowerW,
+                        connectedClients: (port.connectedClients || []).map((client) => ({
+                            id: client.id,
+                            name: client.name
+                        })),
+                        connectedClientNames: port.connectedClientNames || []
+                    }))
+                };
+            }));
+            return switches
+                .filter(Boolean)
+                .sort((a, b) => String(a.deviceName).localeCompare(String(b.deviceName)));
         };
 
         node.fetchDevicePortsPowerLite = async (deviceId) => {
@@ -3700,6 +3781,26 @@ module.exports = function(RED) {
             }
 
             res.json(await server.fetchDevicePorts(deviceId));
+        } catch (error) {
+            res.status(500).json({ error: error.message });
+        }
+    });
+
+    RED.httpAdmin.get("/unifiNetwork/switch-ports", RED.auth.needsPermission("unifi-network-config.read"), async (req, res) => {
+        try {
+            const serverId = String(req.query.serverId || "").trim();
+            if (!serverId) {
+                res.status(400).json({ error: "Missing serverId" });
+                return;
+            }
+
+            const server = RED.nodes.getNode(serverId);
+            if (!server || typeof server.fetchSwitchPortCatalog !== "function") {
+                res.status(404).json({ error: "Configuration node not found" });
+                return;
+            }
+
+            res.json(await server.fetchSwitchPortCatalog());
         } catch (error) {
             res.status(500).json({ error: error.message });
         }
