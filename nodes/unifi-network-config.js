@@ -1658,6 +1658,57 @@ module.exports = function(RED) {
             return mapped;
         }
 
+        // What a UniFi network device is, from the legacy stat/device "type".
+        function describeUnifiDeviceKind(device) {
+            const type = normalizeString(device && device.type).toLowerCase();
+            const kinds = {
+                uap: "Access point",
+                usw: "Switch",
+                ugw: "Gateway",
+                uxg: "Gateway",
+                udm: "Gateway",
+                ucg: "Gateway",
+                ubb: "Bridge",
+                uck: "Cloud Key",
+                uph: "Phone"
+            };
+            return kinds[type] || "UniFi device";
+        }
+
+        // What a client is, so that clients with the same name can be told
+        // apart in the editor. The official API has no category: Ubiquiti
+        // products (Protect cameras, doorbells, NVRs...) carry their product
+        // line in the legacy stat/sta entry; other clients show their vendor.
+        function describeClientKind(client) {
+            const item = client && typeof client === "object" ? client : {};
+            const info = [item.unifi_device_info_from_ucore, item.unifi_device_info]
+                .find((entry) => entry && typeof entry === "object") || {};
+            const productLine = normalizeString(info.product_line || info.productLine).toLowerCase();
+            const model = firstNonEmptyString([
+                info.product_shortname,
+                info.computed_model,
+                info.model_name,
+                info.name
+            ]);
+            if (productLine || model) {
+                let kind = "UniFi device";
+                if (productLine === "protect") {
+                    kind = /nvr|cloud\s*key|\bck\b|vault/i.test(model) ? "NVR" : "Camera";
+                } else if (productLine === "access") {
+                    kind = "Access device";
+                } else if (productLine === "talk") {
+                    kind = "Phone";
+                }
+                return model && model.toLowerCase() !== kind.toLowerCase() ? kind + " " + model : kind;
+            }
+            const vendor = normalizeString(item.oui || item.vendor || item.manufacturer)
+                .replace(/[,(].*$/, "")
+                .replace(/\s+(co|inc|ltd|llc|corp|corporation|gmbh|s\.?p\.?a|technology|technologies)\.?(\s.*)?$/i, "")
+                .trim();
+            const shortVendor = vendor.length > 24 ? vendor.slice(0, 25).replace(/\s+\S*$/, "") : vendor;
+            return shortVendor ? "Client · " + shortVendor : "Client";
+        }
+
         function buildLegacyClientSummary(client, siteId) {
             const item = client && typeof client === "object" && !Array.isArray(client)
                 ? client
@@ -2105,6 +2156,7 @@ module.exports = function(RED) {
                     id: normalizeString(summary.id || fallbackClientId),
                     name: normalizeString(summary.name || fallbackClientId || "Client"),
                     state: normalizeString(summary.state || ""),
+                    kind: describeClientKind(client),
                     siteId: normalizeString(summary.siteId || attachment.siteId),
                     resourceId: normalizeString(summary.resourceId || "")
                 });
@@ -2169,8 +2221,12 @@ module.exports = function(RED) {
                 const legacyDevices = await sharedLookup(shared, "legacyDevices:" + scopedDevice.siteId,
                     () => fetchLegacyDevices(scopedDevice.siteId));
                 const legacyDeviceNamesByMac = new Map();
+                const legacyDeviceKindsByMac = new Map();
                 legacyDevices.forEach((legacyDevice) => {
                     const mac = normalizeIdentifierKey(legacyDevice && legacyDevice.mac);
+                    if (mac) {
+                        legacyDeviceKindsByMac.set(mac, describeUnifiDeviceKind(legacyDevice));
+                    }
                     const name = firstNonEmptyString([
                         legacyDevice && legacyDevice.name,
                         legacyDevice && legacyDevice.displayName,
@@ -2236,6 +2292,7 @@ module.exports = function(RED) {
                         id: mac,
                         name,
                         state: "Device",
+                        kind: legacyDeviceKindsByMac.get(normalizeIdentifierKey(mac)) || "Network device",
                         siteId: scopedDevice.siteId,
                         resourceId: mac
                     });
@@ -2263,6 +2320,7 @@ module.exports = function(RED) {
                         id: mac,
                         name,
                         state: "Device",
+                        kind: legacyDeviceKindsByMac.get(normalizeIdentifierKey(mac)) || "Network device",
                         siteId: scopedDevice.siteId,
                         resourceId: mac
                     });
@@ -2350,7 +2408,8 @@ module.exports = function(RED) {
                         poePowerW: port.poePowerW,
                         connectedClients: (port.connectedClients || []).map((client) => ({
                             id: client.id,
-                            name: client.name
+                            name: client.name,
+                            kind: client.kind || ""
                         })),
                         connectedClientNames: port.connectedClientNames || []
                     }))

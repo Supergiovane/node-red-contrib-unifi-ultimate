@@ -168,6 +168,25 @@
 
             // ---- Catalog ---------------------------------------------------
 
+            // "Name (Kind)", so clients with the same name (a camera and an
+            // access point both called "Garage") can be told apart. The same
+            // client can be reported twice: keep its most specific kind.
+            function labelClients(names, clients) {
+                return names.map(function (name) {
+                    let kind = "";
+                    clients.forEach(function (client) {
+                        const clientKind = String(client && client.kind || "").trim();
+                        if (String(client && client.name || "").trim() !== name || !clientKind) {
+                            return;
+                        }
+                        if (!kind || (kind === "Client" && clientKind !== "Client")) {
+                            kind = clientKind;
+                        }
+                    });
+                    return kind ? name + " (" + kind + ")" : name;
+                });
+            }
+
             function flattenCatalog(data) {
                 const items = [];
                 (Array.isArray(data) ? data : []).forEach(function (sw) {
@@ -197,7 +216,8 @@
                             poeEnabled: String(port.poeEnabled || ""),
                             poePowerW: Number(port.poePowerW),
                             clients: clients,
-                            clientNames: clientNames
+                            clientNames: clientNames,
+                            clientLabels: labelClients(clientNames, clients)
                         });
                     });
                 });
@@ -283,6 +303,7 @@
                         poePowerW: NaN,
                         clients: [],
                         clientNames: [],
+                        clientLabels: [],
                         stored: true,
                         problem: catalogState === "ready" ? "Not found on the controller" : ""
                     });
@@ -298,7 +319,7 @@
                 if (getListLabel() === "port") {
                     return item.deviceName + " · " + portText;
                 }
-                return item.clientNames.length > 0 ? item.clientNames.join(", ") : "";
+                return item.clientLabels.length > 0 ? item.clientLabels.join(", ") : "";
             }
 
             function rowSubtitle(item) {
@@ -307,7 +328,7 @@
                 }
                 const portText = "Port " + item.portIdx + (item.portName ? " (" + item.portName + ")" : "");
                 if (getListLabel() === "port") {
-                    return item.clientNames.join(", ");
+                    return item.clientLabels.join(", ");
                 }
                 return item.deviceName + " · " + portText;
             }
@@ -387,7 +408,7 @@
                         return true;
                     }
                     return [item.deviceName, item.portName, "port " + item.portIdx, "p" + item.portIdx]
-                        .concat(item.clientNames)
+                        .concat(item.clientLabels)
                         .join(" ")
                         .toLowerCase()
                         .indexOf(search) !== -1;

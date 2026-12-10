@@ -202,7 +202,8 @@ The **Clients Control** node switches PoE, or enables and disables the switch po
 
 1. Choose **Control** (PoE, or Enable/Disable port) and **Action** (see below).
 2. Tick the ports in the **Ports** list. It shows every port of every UniFi switch: with **Control** set to **PoE** only PoE ports are listed, with **Enable/Disable port** all of them.
-   - Type in the field above the list to filter by client, switch or port (`port 5` or `p5`).
+   - Each connected client is shown with its kind in brackets, for example `Garage (Camera G4 Bullet)` or `Garage (Access point)`, so clients with the same name can be told apart. UniFi devices show what they are (access point, switch, gateway, Protect camera or NVR); other clients show their vendor, for example `Client · Apple`.
+   - Type in the field above the list to filter by client, kind, switch or port (`port 5` or `p5`, `camera`).
    - **All**, **Selected** and **Not selected** choose which ports are shown.
    - **Client** shows each port by what is connected to it; **Switch + port** shows it by switch name and port number.
    - **Select all** and **Unselect all** act on the ports shown: filter first to tick a group at once.
