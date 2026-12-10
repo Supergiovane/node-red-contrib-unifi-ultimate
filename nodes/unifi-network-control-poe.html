@@ -462,6 +462,123 @@
                     .append("<span class='unifi-poe-spinner'></span>");
             }
 
+            // ---- Switch now (on/off buttons) ---------------------------------
+
+            const switching = new Set();
+
+            function canSwitch(item) {
+                return !item.stored && !item.problem && isEligible(item);
+            }
+
+            function rowIsOn(item) {
+                if (getControlType() === "poe") {
+                    return item.poeEnabled === "on";
+                }
+                return String(item.state).toUpperCase() === "UP";
+            }
+
+            function syncSwitchButtons() {
+                $("[data-poe-switch-all]").prop("disabled", switching.size > 0 || catalogState !== "ready");
+            }
+
+            // Changes the ports at once, through the deployed node. The list
+            // shows the new state as soon as the controller accepts it, then
+            // is read again from the controller.
+            function switchPorts(items, on) {
+                if (items.length === 0 || switching.size > 0) {
+                    return;
+                }
+                const controlType = getControlType();
+                items.forEach(function (item) { switching.add(item.key); });
+                syncSwitchButtons();
+                renderList();
+                $.ajax({
+                    url: "unifiNetwork/clients-control/" + encodeURIComponent(node.id) + "/switch",
+                    method: "POST",
+                    contentType: "application/json",
+                    data: JSON.stringify({
+                        on: on,
+                        controlType: controlType,
+                        targets: items.map(function (item) {
+                            return { deviceId: item.deviceId, portIdx: item.portIdx };
+                        })
+                    })
+                }).done(function (result) {
+                    (result && Array.isArray(result.results) ? result.results : []).forEach(function (entry) {
+                        if (!entry.ok) {
+                            return;
+                        }
+                        const item = catalog.find(function (row) {
+                            return row.key === targetKey(entry.deviceId, entry.portIdx);
+                        });
+                        if (!item) {
+                            return;
+                        }
+                        if (controlType === "poe") {
+                            item.poeEnabled = on ? "on" : "off";
+                        } else {
+                            item.state = on ? "UP" : "DOWN";
+                        }
+                    });
+                    const what = controlType === "poe" ? "PoE" : "Port";
+                    const failed = result && result.failed > 0
+                        ? " " + result.failed + " failed: " + (result.results.find(function (entry) { return !entry.ok; }) || {}).error
+                        : "";
+                    RED.notify(what + " " + (on ? "on" : "off") + ": " + (result ? result.ok : 0) + " of " + items.length + " ports." + failed,
+                        { type: failed ? "warning" : "success", timeout: failed ? 8000 : 3000 });
+                }).fail(function (xhr) {
+                    RED.notify((xhr && xhr.responseJSON && xhr.responseJSON.error) || "Unable to switch the ports.",
+                        { type: "error", timeout: 6000 });
+                }).always(function () {
+                    switching.clear();
+                    syncSwitchButtons();
+                    renderList();
+                    // Read the real state again once the switch has applied it.
+                    setTimeout(function () {
+                        if (switching.size === 0 && $list.closest("body").length > 0) {
+                            loadCatalog(true);
+                        }
+                    }, 4000);
+                });
+            }
+
+            // "All on" / "All off": every port shown in the list, ticked or not.
+            function confirmSwitchAll(on) {
+                const items = visibleRows().filter(canSwitch);
+                if (items.length === 0) {
+                    RED.notify("No ports to switch in the list.", { type: "warning", timeout: 3000 });
+                    return;
+                }
+                const isPoe = getControlType() === "poe";
+                const verb = on ? "Turn on" : "Turn off";
+                const portsText = items.length + (items.length === 1 ? " port" : " ports");
+                let text = "<p>" + verb + " " + (isPoe ? "PoE on " : "") + portsText + " shown in the list, ticked or not?</p>";
+                if (!on) {
+                    text += isPoe
+                        ? "<p>Devices powered by these ports (cameras, access points...) will shut down.</p>"
+                        : "<p><strong>Disabling ports can cut off the network</strong>, including the connection to Node-RED and to the controller, if an uplink port is among them. Filter the list first to switch only some ports.</p>";
+                }
+                const dialog = RED.notify(text, {
+                    modal: true,
+                    fixed: true,
+                    type: on ? "info" : "warning",
+                    buttons: [
+                        {
+                            text: "Cancel",
+                            click: function () { dialog.close(); }
+                        },
+                        {
+                            text: verb + " " + portsText,
+                            class: "primary",
+                            click: function () {
+                                dialog.close();
+                                switchPorts(items, on);
+                            }
+                        }
+                    ]
+                });
+            }
+
             function renderList() {
                 if (catalogState === "loading" && selected.size === 0) {
                     $list.empty().append(loadingSpinner());
@@ -520,12 +637,25 @@
                     if (badge) {
                         $("<span class='unifi-poe-badge'></span>").text(badge).appendTo($row);
                     }
+                    if (canSwitch(item)) {
+                        const isOn = rowIsOn(item);
+                        const what = getControlType() === "poe" ? "PoE" : "the port";
+                        $("<button type='button' class='red-ui-button red-ui-button-small unifi-poe-switch'></button>")
+                            .toggleClass("is-on", isOn)
+                            .toggleClass("is-busy", switching.has(item.key))
+                            .prop("disabled", switching.size > 0)
+                            .attr("title", (isOn ? "Turn off " : "Turn on ") + what + " now")
+                            .attr("aria-label", (isOn ? "Turn off " : "Turn on ") + what + " now")
+                            .append($("<i class='fa'></i>").addClass(switching.has(item.key) ? "fa-circle-o-notch fa-spin" : "fa-power-off"))
+                            .appendTo($row);
+                    }
                     $row.appendTo($list);
                 });
             }
 
             function render() {
                 $("#node-row-targets").toggle(hasSelection($server));
+                syncSwitchButtons();
                 renderList();
             }
 
@@ -626,6 +756,23 @@
                 persistTargets();
                 syncPowerActionAvailability();
                 renderList();
+            });
+
+            $list.on("click", ".unifi-poe-switch", function (event) {
+                // The button sits inside the row's label: keep the click from
+                // ticking the row.
+                event.preventDefault();
+                event.stopPropagation();
+                const key = $(this).closest(".unifi-poe-row").attr("data-key");
+                const item = catalog.find(function (entry) { return entry.key === key; });
+                if (item && canSwitch(item)) {
+                    switchPorts([item], !rowIsOn(item));
+                }
+            });
+
+            $("[data-poe-switch-all]").on("click", function (event) {
+                event.preventDefault();
+                confirmSwitchAll($(this).attr("data-poe-switch-all") === "on");
             });
 
             $("[data-poe-view]").on("click", function (event) {
@@ -751,6 +898,9 @@
                 </span>
                 <span class="button-group">
                     <button type="button" class="red-ui-button" data-poe-bulk="select" title="Select the ports shown"><i class="fa fa-check-square-o"></i> Select all</button><button type="button" class="red-ui-button" data-poe-bulk="deselect" title="Unselect the ports shown"><i class="fa fa-square-o"></i> Unselect all</button>
+                </span>
+                <span class="button-group" title="Turn on or off now every port shown in the list, ticked or not. Works on the deployed node.">
+                    <button type="button" class="red-ui-button" data-poe-switch-all="on"><i class="fa fa-power-off unifi-poe-icon-on"></i> All on</button><button type="button" class="red-ui-button" data-poe-switch-all="off"><i class="fa fa-power-off"></i> All off</button>
                 </span>
             </div>
             <div id="unifi-poe-list" class="unifi-poe-list"></div>
@@ -916,6 +1066,17 @@
         color: var(--red-ui-text-color-error, #d6615f);
     }
 
+    #unifi-poe-list .unifi-poe-row .unifi-poe-switch {
+        flex: 0 0 auto;
+        min-width: 26px;
+        color: var(--red-ui-secondary-text-color, #999);
+    }
+
+    #unifi-poe-list .unifi-poe-row .unifi-poe-switch.is-on i,
+    .unifi-poe-icon-on {
+        color: #3a9d4a;
+    }
+
     .unifi-poe-badge {
         flex: 0 0 auto;
         font-size: 11px;
@@ -994,6 +1155,7 @@
         <li><b>All</b> / <b>Selected</b> / <b>Not selected</b> choose which ports are shown.</li>
         <li><b>Client</b> shows each port by the client or UniFi device connected to it; <b>Switch + port</b> shows it by switch name and port number.</li>
         <li><b>Select all</b> and <b>Unselect all</b> act on the ports currently shown, so filter first to tick a group.</li>
+        <li>The <i class="fa fa-power-off"></i> button on each port turns it on or off right away (PoE, or the whole port with <code>Enable/Disable port</code>). <b>All on</b> and <b>All off</b> do the same, after a confirmation, on every port shown in the list, ticked or not. They act through the deployed node, so deploy it first.</li>
         <li>The <i class="fa fa-refresh"></i> button reads the ports again from the controller.</li>
         <li>Below the list, <b>PoE power of the selected ports</b> adds up the PoE draw of the ticked ports, as read when the list was loaded.</li>
         <li>A ticked port that is no longer on the controller, or that is not PoE-capable while <b>Control</b> is <code>PoE</code>, stays in the list marked in red: untick it to remove it.</li>

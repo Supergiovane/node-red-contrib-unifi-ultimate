@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.30 Dec 2026
+
+- **Clients Control editor:** each port in the list has an on/off button that turns it on or off right away (PoE, or the whole port with **Enable/Disable port**); the icon is green when the port is on. **All on** and **All off** turn on or off every port shown in the list, ticked or not, after a confirmation. The buttons act through the deployed node, so deploy it first.
+
 ## 1.1.29 Dec 2026
 
 - **Clients Control editor:** each client in the port list shows its kind in brackets, for example `Garage (Camera G4 Bullet)` or `Garage (Access point)`, so clients with the same name can be told apart. UniFi devices show what they are (access point, switch, gateway, Protect camera, NVR); other clients show their vendor. The filter also searches the kind.

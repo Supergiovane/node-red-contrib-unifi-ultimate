@@ -952,7 +952,7 @@ module.exports = function(RED) {
             }
         }
 
-        async function runActionOnTarget(target, effectiveAction) {
+        async function applyActionToTarget(target, effectiveAction) {
             const deviceId = resolveDeviceId(target.deviceId);
             if (!deviceId) {
                 throw new Error("Missing switch device id.");
@@ -968,17 +968,62 @@ module.exports = function(RED) {
                 throw new Error("Missing port index.");
             }
 
-            let result;
             if (effectiveAction.type === "poeMode") {
-                result = await invokePoeMode(deviceId, scoped, portIdx, effectiveAction);
-            } else if (effectiveAction.type === "portForward") {
-                result = await invokePortForward(deviceId, scoped, portIdx, effectiveAction);
-            } else {
-                result = await invokePowerCycle(deviceId, scoped, portIdx, effectiveAction);
+                return invokePoeMode(deviceId, scoped, portIdx, effectiveAction);
             }
-            const powerSnapshot = await fetchSelectedPortSummary(deviceId, portIdx);
+            if (effectiveAction.type === "portForward") {
+                return invokePortForward(deviceId, scoped, portIdx, effectiveAction);
+            }
+            return invokePowerCycle(deviceId, scoped, portIdx, effectiveAction);
+        }
+
+        async function runActionOnTarget(target, effectiveAction) {
+            const result = await applyActionToTarget(target, effectiveAction);
+            const powerSnapshot = await fetchSelectedPortSummary(resolveDeviceId(target.deviceId), resolvePortIdx(target.portIdx));
             return { result, powerSnapshot };
         }
+
+        // Turn ports on or off from the editor's list buttons, whatever the
+        // node's configured targets and action. The ports are changed one at a
+        // time: each change rewrites the switch's port overrides, so two at
+        // once on the same switch would overwrite each other.
+        node.switchPortsFromEditor = async (targets, on, controlType) => {
+            if (!node.server) {
+                throw new Error("Unifi Network configuration is missing.");
+            }
+            const type = controlType === "port" ? "port" : "poe";
+            const effectiveAction = resolveActionFromMessage(
+                resolveEffectiveConfiguredAction(type, "msgPayload"),
+                { payload: on === true }
+            );
+            const results = [];
+            for (const target of targets) {
+                try {
+                    await applyActionToTarget(target, effectiveAction);
+                    results.push({ deviceId: target.deviceId, portIdx: target.portIdx, ok: true });
+                } catch (error) {
+                    results.push({
+                        deviceId: target.deviceId,
+                        portIdx: target.portIdx,
+                        ok: false,
+                        error: error && error.message ? error.message : String(error || "unknown error")
+                    });
+                }
+            }
+            const okCount = results.filter((entry) => entry.ok).length;
+            setNodeStatus({
+                fill: okCount === results.length ? "green" : (okCount === 0 ? "red" : "yellow"),
+                shape: "dot",
+                text: `${effectiveAction.payloadAction} ${okCount}/${results.length} (editor)`
+            });
+            return {
+                action: effectiveAction.payloadAction,
+                total: results.length,
+                ok: okCount,
+                failed: results.length - okCount,
+                results
+            };
+        };
 
         function buildTargetResult(target, effectiveAction, ok, runOutput, error) {
             const entry = {
@@ -1165,4 +1210,34 @@ module.exports = function(RED) {
     }
 
     RED.nodes.registerType("unifi-network-control-poe", UnifiNetworkControlPoeNode);
+
+    // The editor's on/off buttons. They act through the deployed node, so the
+    // node (and its connection) must be deployed first.
+    RED.httpAdmin.post("/unifiNetwork/clients-control/:id/switch", RED.auth.needsPermission("unifi-network-control-poe.write"), async (req, res) => {
+        try {
+            const node = RED.nodes.getNode(String(req.params.id || ""));
+            if (!node || typeof node.switchPortsFromEditor !== "function") {
+                res.status(404).json({ error: "Deploy this node first, then use the buttons." });
+                return;
+            }
+            const body = req.body && typeof req.body === "object" ? req.body : {};
+            const targets = (Array.isArray(body.targets) ? body.targets : [])
+                .map((entry) => ({
+                    deviceId: normalizeString(entry && entry.deviceId),
+                    portIdx: resolvePortIdx(entry && entry.portIdx)
+                }))
+                .filter((entry) => entry.deviceId && Number.isFinite(entry.portIdx));
+            if (targets.length === 0) {
+                res.status(400).json({ error: "No ports to switch." });
+                return;
+            }
+            if (typeof body.on !== "boolean") {
+                res.status(400).json({ error: "Missing on (true/false)." });
+                return;
+            }
+            res.json(await node.switchPortsFromEditor(targets, body.on, body.controlType));
+        } catch (error) {
+            res.status(500).json({ error: error.message });
+        }
+    });
 };
