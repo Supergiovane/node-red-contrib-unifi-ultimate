@@ -209,6 +209,28 @@ module.exports = function(RED) {
             schedulePortOverrideCacheSave();
         };
 
+        // The last PoE mode seen on a port while it was giving power. Kept in the
+        // same persisted cache under `${mac}|${portIdx}|poe`.
+        node.rememberPoeMode = (deviceMac, portIdx, poeMode) => {
+            const key = portOverrideCacheKey(deviceMac, portIdx);
+            const mode = normalizeString(poeMode);
+            if (!key || !mode || mode === "off") {
+                return;
+            }
+            const current = node.portOverrideCache.get(`${key}|poe`);
+            if (current && current.poeMode === mode) {
+                return;
+            }
+            node.portOverrideCache.set(`${key}|poe`, { poeMode: mode });
+            schedulePortOverrideCacheSave();
+        };
+
+        node.getLastPoeMode = (deviceMac, portIdx) => {
+            const key = portOverrideCacheKey(deviceMac, portIdx);
+            const value = key ? node.portOverrideCache.get(`${key}|poe`) : null;
+            return value && value.poeMode ? value.poeMode : "";
+        };
+
         // Refresh the cache from a freshly fetched legacy device. Only ports that
         // are currently enabled update the cache; a disabled port keeps whatever
         // enabled snapshot we already have, so its VLAN can be restored later.
@@ -235,8 +257,22 @@ module.exports = function(RED) {
                 }
             });
             overridesByIdx.forEach((_override, idx) => indices.add(idx));
+            const tableByIdx = new Map();
+            (Array.isArray(device.port_table) ? device.port_table : []).forEach((port) => {
+                const idx = Number(port && port.port_idx);
+                if (Number.isFinite(idx)) {
+                    tableByIdx.set(Math.trunc(idx), port);
+                }
+            });
             indices.forEach((idx) => {
                 const override = overridesByIdx.get(idx) || null;
+                // Remember the port's PoE mode while it gives power (auto,
+                // passthrough, pasv24...), so turning PoE back on restores it.
+                const sourcePort = tableByIdx.get(idx) || null;
+                const poeMode = normalizeString((override && override.poe_mode) || (sourcePort && sourcePort.poe_mode));
+                if (poeMode && poeMode !== "off") {
+                    node.rememberPoeMode(mac, idx, poeMode);
+                }
                 const forward = override ? normalizeString(override.forward) : "";
                 if (forward === "disabled") {
                     // Keep the last known enabled snapshot instead of overwriting it.

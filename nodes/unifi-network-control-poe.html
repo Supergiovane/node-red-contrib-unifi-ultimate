@@ -1155,7 +1155,7 @@
         <li><b>All</b> / <b>Selected</b> / <b>Not selected</b> choose which ports are shown.</li>
         <li><b>Client</b> shows each port by the client or UniFi device connected to it; <b>Switch + port</b> shows it by switch name and port number.</li>
         <li><b>Select all</b> and <b>Unselect all</b> act on the ports currently shown, so filter first to tick a group.</li>
-        <li>The <i class="fa fa-power-off"></i> button on each port turns it on or off right away (PoE, or the whole port with <code>Enable/Disable port</code>). <b>All on</b> and <b>All off</b> do the same, after a confirmation, on every port shown in the list, ticked or not. They act through the deployed node, so deploy it first.</li>
+        <li>The <i class="fa fa-power-off"></i> button on each port turns it on or off right away (PoE, or the whole port with <code>Enable/Disable port</code>). <b>All on</b> and <b>All off</b> do the same, after a confirmation, on every port shown in the list, ticked or not. Ports already in that state are left alone, each switch gets one write for all its ports, and PoE comes back in the mode the port had before (Passthrough, 24V Passive or Auto). They act through the deployed node, so deploy it first.</li>
         <li>The <i class="fa fa-refresh"></i> button reads the ports again from the controller.</li>
         <li>Below the list, <b>PoE power of the selected ports</b> adds up the PoE draw of the ticked ports, as read when the list was loaded.</li>
         <li>A ticked port that is no longer on the controller, or that is not PoE-capable while <b>Control</b> is <code>PoE</code>, stays in the list marked in red: untick it to remove it.</li>

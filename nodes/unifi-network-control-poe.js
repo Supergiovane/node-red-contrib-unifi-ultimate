@@ -592,8 +592,17 @@ module.exports = function(RED) {
         }
 
         async function applyLegacyPortOverridePatch(deviceId, scoped, portIdx, patch, statusText, metaExtra) {
-            // Shared path for the legacy REST device update used by both PoE mode
-            // and port enable/disable: they only differ in the override patch.
+            return applyLegacyPortOverridePatches(deviceId, scoped, [{ portIdx, patch }], statusText, metaExtra);
+        }
+
+        // Shared path for the legacy REST device update used by both PoE mode
+        // and port enable/disable: they only differ in the override patch.
+        // Every port of one switch goes in ONE write: each write makes the
+        // switch provision again, and a write per port (as "All on" did in
+        // 1.1.30) made it provision once per port, dropping PoE meanwhile.
+        // Ports already in the wanted state are left out; with none to change
+        // nothing is written. `changed` lists the port indexes really written.
+        async function applyLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra) {
             if (typeof node.server.executeLegacyNetworkRequest !== "function") {
                 throw new Error("This action requires the UniFi Network legacy API helper.");
             }
@@ -623,7 +632,27 @@ module.exports = function(RED) {
             }
 
             const path = `/api/s/${encodeURIComponent(legacySiteName)}/rest/device/${encodeURIComponent(legacyDevice._id)}`;
-            const portOverrides = buildPortOverrides(legacyDevice, portIdx, patch);
+            let portOverrides = Array.isArray(legacyDevice.port_overrides) ? legacyDevice.port_overrides.map((port) => ({ ...port })) : [];
+            const changed = [];
+            const overrideOf = (list, idx) => JSON.stringify(list.find((port) => Number(port && port.port_idx) === idx) || null);
+            for (const item of items) {
+                const next = buildPortOverrides({ ...legacyDevice, port_overrides: portOverrides }, item.portIdx, item.patch);
+                if (overrideOf(next, item.portIdx) !== overrideOf(portOverrides, item.portIdx)) {
+                    changed.push(item.portIdx);
+                }
+                portOverrides = next;
+            }
+            const meta = (extra) => buildMetadata(deviceId, undefined, items.length === 1 ? items[0].portIdx : undefined, {
+                source: "legacy-port-overrides",
+                method: extra ? "NONE" : "PUT",
+                path,
+                ports: items.map((item) => item.portIdx),
+                changedPorts: changed,
+                ...(metaExtra || {})
+            });
+            if (changed.length === 0) {
+                return { response: { statusCode: 200, payload: null }, metadata: meta(true), changed };
+            }
             setNodeStatus({ fill: "blue", shape: "dot", text: statusText });
 
             const response = await node.server.executeLegacyNetworkRequest({
@@ -643,14 +672,30 @@ module.exports = function(RED) {
                 throw new Error(`Port override request failed (${response.statusCode})${errorDetail ? `: ${errorDetail}` : ""}.`);
             }
 
-            return {
-                response,
-                metadata: buildMetadata(deviceId, undefined, portIdx, {
-                    source: "legacy-port-overrides",
-                    method: "PUT",
-                    path,
-                    ...(metaExtra || {})
-                })
+            return { response, metadata: meta(false), changed };
+        }
+
+        // The PoE override patch for one port. Turning PoE on restores the mode
+        // the port had while it gave power (passthrough, pasv24...), "auto"
+        // only when it was never seen on: forcing "auto" turned passthrough
+        // ports (UDB, in-wall access points) off. A port already in the wanted
+        // state gets no patch.
+        function poePatch(action, portIdx) {
+            return (existing, sourcePort, device) => {
+                const current = normalizeString((existing && existing.poe_mode) || (sourcePort && sourcePort.poe_mode));
+                if (action.poeMode === "off") {
+                    return current === "off" ? {} : { poe_mode: "off" };
+                }
+                if (action.poeMode !== "auto") {
+                    return current === action.poeMode ? {} : { poe_mode: action.poeMode };
+                }
+                if (current && current !== "off") {
+                    return {};
+                }
+                const remembered = device && node.server && typeof node.server.getLastPoeMode === "function"
+                    ? node.server.getLastPoeMode(device.mac, portIdx)
+                    : "";
+                return { poe_mode: remembered || "auto" };
             };
         }
 
@@ -659,7 +704,7 @@ module.exports = function(RED) {
                 deviceId,
                 scoped,
                 portIdx,
-                { poe_mode: action.poeMode },
+                poePatch(action, portIdx),
                 `${action.poeMode} p${portIdx}`,
                 {
                     action: action.payloadAction,
@@ -696,7 +741,7 @@ module.exports = function(RED) {
             }
         }
 
-        async function invokePortForward(deviceId, scoped, portIdx, action) {
+        async function portForwardPatch(scoped, portIdx, action) {
             const disabling = action.forward === "disabled";
             let patch;
             if (disabling) {
@@ -757,12 +802,16 @@ module.exports = function(RED) {
                     return recover;
                 };
             }
+            return patch;
+        }
 
+        async function invokePortForward(deviceId, scoped, portIdx, action) {
+            const disabling = action.forward === "disabled";
             return applyLegacyPortOverridePatch(
                 deviceId,
                 scoped,
                 portIdx,
-                patch,
+                await portForwardPatch(scoped, portIdx, action),
                 `${disabling ? "disable" : "enable"} port p${portIdx}`,
                 {
                     action: action.payloadAction,
@@ -977,10 +1026,80 @@ module.exports = function(RED) {
             return invokePowerCycle(deviceId, scoped, portIdx, effectiveAction);
         }
 
-        async function runActionOnTarget(target, effectiveAction) {
-            const result = await applyActionToTarget(target, effectiveAction);
-            const powerSnapshot = await fetchSelectedPortSummary(resolveDeviceId(target.deviceId), resolvePortIdx(target.portIdx));
-            return { result, powerSnapshot };
+        // Applies the action to many targets: the ports of one switch go in one
+        // write (PoE mode, port enable/disable); a power cycle stays one request
+        // per port. Returns one { target, ok, result | error } per target, in order.
+        async function applyActionToTargets(targets, effectiveAction) {
+            const outcomes = targets.map((target) => ({ target, ok: false }));
+            const batched = effectiveAction && (effectiveAction.type === "poeMode" || effectiveAction.type === "portForward");
+            if (!batched) {
+                for (const outcome of outcomes) {
+                    try {
+                        outcome.result = await applyActionToTarget(outcome.target, effectiveAction);
+                        outcome.ok = true;
+                    } catch (error) {
+                        outcome.error = error;
+                    }
+                }
+                return outcomes;
+            }
+            const groups = new Map();
+            for (const outcome of outcomes) {
+                try {
+                    const deviceId = resolveDeviceId(outcome.target.deviceId);
+                    if (!deviceId) {
+                        throw new Error("Missing switch device id.");
+                    }
+                    const scoped = resolveScopedIdentifiers("device", deviceId);
+                    if (!scoped.siteId || !scoped.resourceId) {
+                        throw new Error("Target selection is invalid. Re-add the target from the editor.");
+                    }
+                    const portIdx = resolvePortIdx(outcome.target.portIdx);
+                    if (!Number.isFinite(portIdx)) {
+                        throw new Error("Missing port index.");
+                    }
+                    if (!groups.has(deviceId)) {
+                        groups.set(deviceId, { scoped, items: [] });
+                    }
+                    groups.get(deviceId).items.push({ outcome, portIdx });
+                } catch (error) {
+                    outcome.error = error;
+                }
+            }
+            for (const [deviceId, group] of groups) {
+                try {
+                    const items = [];
+                    for (const entry of group.items) {
+                        items.push({
+                            portIdx: entry.portIdx,
+                            patch: effectiveAction.type === "poeMode"
+                                ? poePatch(effectiveAction, entry.portIdx)
+                                : await portForwardPatch(group.scoped, entry.portIdx, effectiveAction)
+                        });
+                    }
+                    const ports = group.items.map((entry) => `p${entry.portIdx}`).join(",");
+                    const statusText = effectiveAction.type === "poeMode"
+                        ? `${effectiveAction.poeMode} ${ports}`
+                        : `${effectiveAction.forward === "disabled" ? "disable" : "enable"} port ${ports}`;
+                    const result = await applyLegacyPortOverridePatches(deviceId, group.scoped, items, statusText, {
+                        action: effectiveAction.payloadAction,
+                        requestedAction: effectiveAction.payloadAction,
+                        ...(effectiveAction.type === "poeMode"
+                            ? { poeMode: effectiveAction.poeMode }
+                            : { forward: effectiveAction.forward === "disabled" ? "disabled" : "all" })
+                    });
+                    group.items.forEach((entry) => {
+                        entry.outcome.ok = true;
+                        entry.outcome.result = result;
+                        entry.outcome.changed = result.changed.includes(entry.portIdx);
+                    });
+                } catch (error) {
+                    group.items.forEach((entry) => {
+                        entry.outcome.error = error;
+                    });
+                }
+            }
+            return outcomes;
         }
 
         // Turn ports on or off from the editor's list buttons, whatever the
@@ -996,20 +1115,14 @@ module.exports = function(RED) {
                 resolveEffectiveConfiguredAction(type, "msgPayload"),
                 { payload: on === true }
             );
-            const results = [];
-            for (const target of targets) {
-                try {
-                    await applyActionToTarget(target, effectiveAction);
-                    results.push({ deviceId: target.deviceId, portIdx: target.portIdx, ok: true });
-                } catch (error) {
-                    results.push({
-                        deviceId: target.deviceId,
-                        portIdx: target.portIdx,
-                        ok: false,
-                        error: error && error.message ? error.message : String(error || "unknown error")
-                    });
-                }
-            }
+            const results = (await applyActionToTargets(targets, effectiveAction)).map((outcome) => (outcome.ok
+                ? { deviceId: outcome.target.deviceId, portIdx: outcome.target.portIdx, ok: true, changed: outcome.changed !== false }
+                : {
+                    deviceId: outcome.target.deviceId,
+                    portIdx: outcome.target.portIdx,
+                    ok: false,
+                    error: outcome.error && outcome.error.message ? outcome.error.message : String(outcome.error || "unknown error")
+                }));
             const okCount = results.filter((entry) => entry.ok).length;
             setNodeStatus({
                 fill: okCount === results.length ? "green" : (okCount === 0 ? "red" : "yellow"),
@@ -1078,13 +1191,18 @@ module.exports = function(RED) {
             const effectiveAction = resolveActionFromMessage(action, msg);
 
             const results = [];
-            for (const target of targets) {
-                try {
-                    const runOutput = await runActionOnTarget(target, effectiveAction);
-                    results.push(buildTargetResult(target, effectiveAction, true, runOutput, null));
-                } catch (error) {
-                    results.push(buildTargetResult(target, effectiveAction, false, null, error));
+            for (const outcome of await applyActionToTargets(targets, effectiveAction)) {
+                if (!outcome.ok) {
+                    results.push(buildTargetResult(outcome.target, effectiveAction, false, null, outcome.error));
+                    continue;
                 }
+                let powerSnapshot = null;
+                try {
+                    powerSnapshot = await fetchSelectedPortSummary(resolveDeviceId(outcome.target.deviceId), resolvePortIdx(outcome.target.portIdx));
+                } catch (error) {
+                    // The action succeeded; the power reading is only extra detail.
+                }
+                results.push(buildTargetResult(outcome.target, effectiveAction, true, { result: outcome.result, powerSnapshot }, null));
             }
 
             const okCount = results.filter((entry) => entry.ok).length;

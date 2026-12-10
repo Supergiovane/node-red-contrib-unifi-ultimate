@@ -209,6 +209,8 @@ The **Clients Control** node switches PoE, or enables and disables the switch po
    - **Select all** and **Unselect all** act on the ports shown: filter first to tick a group at once.
    - The <i class="fa fa-power-off"></i> button on each port turns it on or off right away: PoE with **Control** set to **PoE**, the whole port with **Enable/Disable port**. The icon is green when the port is on.
    - **All on** and **All off** turn on or off right away every port shown in the list, ticked or not, after asking for confirmation. Filter the list first to switch only some ports. With **Enable/Disable port**, **All off** can also disable the uplink and cut off the network, Node-RED and the controller included.
+   - Ports already on (or off) are left alone, and all the ports of one switch are changed in a single write, so each switch applies the change once.
+   - Turning PoE on gives back the PoE mode the port had before it was turned off: **Passthrough** on a UDB or an in-wall access point, **24V Passive**, or **Auto**. A port the node has never seen giving power gets **Auto**.
    - These buttons act through the deployed node: deploy the node first. They do not change the node's targets or action, and the node emits no message.
    - A ticked port that is no longer on the controller, or that is not a PoE port while **Control** is **PoE**, stays in the list marked in red: untick it to remove it.
 

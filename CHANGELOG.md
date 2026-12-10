@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.31 Dec 2026
+
+- **Clients Control, fix:** turning PoE on (**All on**, the port buttons, **Enable PoE** and `msg.payload` `true`) gives back the PoE mode the port had while it gave power, instead of always setting **Auto**. In 1.1.30 a **Passthrough** port (UDB, in-wall access points) or a **24V Passive** one was set to Auto and stopped powering its device. The mode is remembered for every port the node reads, and kept across restarts. If a port is already off because of 1.1.30, set its PoE mode again in UniFi once.
+- **Clients Control, fix:** the ports of one switch are changed in a single write, and ports already in the wanted state are not written at all. Before, **All on** wrote the switch once per port, also for ports already on, and each write made the switch provision again, so PoE devices could restart. This applies to the editor buttons and to messages with many targets.
+
 ## 1.1.30 Dec 2026
 
 - **Clients Control editor:** each port in the list has an on/off button that turns it on or off right away (PoE, or the whole port with **Enable/Disable port**); the icon is green when the port is on. **All on** and **All off** turn on or off every port shown in the list, ticked or not, after a confirmation. The buttons act through the deployed node, so deploy it first.
