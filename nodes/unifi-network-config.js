@@ -225,6 +225,25 @@ module.exports = function(RED) {
             schedulePortOverrideCacheSave();
         };
 
+        // One change at a time per switch, for every node using this
+        // connection: a port change reads the switch's port overrides and
+        // writes the whole list back, so two changes at once on the same
+        // switch would overwrite each other.
+        const deviceLocks = new Map();
+        node.runDeviceExclusive = (key, task) => {
+            const lockKey = normalizeString(key) || "_";
+            const previous = deviceLocks.get(lockKey) || Promise.resolve();
+            const run = previous.catch(() => {}).then(task);
+            const tail = run.catch(() => {});
+            deviceLocks.set(lockKey, tail);
+            tail.then(() => {
+                if (deviceLocks.get(lockKey) === tail) {
+                    deviceLocks.delete(lockKey);
+                }
+            });
+            return run;
+        };
+
         node.getLastPoeMode = (deviceMac, portIdx) => {
             const key = portOverrideCacheKey(deviceMac, portIdx);
             const value = key ? node.portOverrideCache.get(`${key}|poe`) : null;

@@ -249,6 +249,7 @@
                         catalog = flattenCatalog(data);
                         catalogState = "ready";
                         render();
+                        checkPending();
                     })
                     .fail(function (xhr) {
                         if (xhr && xhr.statusText === "abort") {
@@ -465,6 +466,54 @@
             // ---- Switch now (on/off buttons) ---------------------------------
 
             const switching = new Set();
+            // Ports written to the switch and not yet reported in the new
+            // state: key -> { on, name }. The switch takes some seconds to
+            // provision, so the list is read again until they change.
+            const pending = new Map();
+            let pendingTimer = null;
+            let pendingSince = 0;
+            const PENDING_POLL_MS = 4000;
+            const PENDING_TIMEOUT_MS = 45000;
+
+            function checkPending() {
+                if (pending.size === 0 || catalogState !== "ready") {
+                    return;
+                }
+                pending.forEach(function (wanted, key) {
+                    const item = catalog.find(function (row) { return row.key === key; });
+                    if (item && rowIsOn(item) === wanted.on) {
+                        pending.delete(key);
+                    }
+                });
+                if (pending.size === 0) {
+                    clearTimeout(pendingTimer);
+                    pendingTimer = null;
+                    renderList();
+                    return;
+                }
+                if (Date.now() - pendingSince >= PENDING_TIMEOUT_MS) {
+                    const names = Array.from(pending.values()).map(function (wanted) { return wanted.name; });
+                    RED.notify("The switch has not applied the change on " + names.length
+                        + (names.length === 1 ? " port: " : " ports: ") + names.join(", ")
+                        + ". Check the port in UniFi (port profile, PoE budget) and try again.",
+                    { type: "warning", timeout: 10000 });
+                    pending.clear();
+                    renderList();
+                    return;
+                }
+                renderList();
+                schedulePendingCheck();
+            }
+
+            function schedulePendingCheck() {
+                clearTimeout(pendingTimer);
+                pendingTimer = setTimeout(function () {
+                    pendingTimer = null;
+                    if ($list.closest("body").length > 0 && pending.size > 0) {
+                        loadCatalog(true);
+                    }
+                }, PENDING_POLL_MS);
+            }
 
             function canSwitch(item) {
                 return !item.stored && !item.problem && isEligible(item);
@@ -505,21 +554,18 @@
                     })
                 }).done(function (result) {
                     (result && Array.isArray(result.results) ? result.results : []).forEach(function (entry) {
-                        if (!entry.ok) {
+                        if (!entry.ok || entry.changed === false) {
                             return;
                         }
-                        const item = catalog.find(function (row) {
-                            return row.key === targetKey(entry.deviceId, entry.portIdx);
-                        });
-                        if (!item) {
-                            return;
-                        }
-                        if (controlType === "poe") {
-                            item.poeEnabled = on ? "on" : "off";
-                        } else {
-                            item.state = on ? "UP" : "DOWN";
+                        const key = targetKey(entry.deviceId, entry.portIdx);
+                        const item = catalog.find(function (row) { return row.key === key; });
+                        if (item) {
+                            pending.set(key, { on: on, name: rowTitle(item) || (item.deviceName + " p" + item.portIdx) });
                         }
                     });
+                    if (pending.size > 0) {
+                        pendingSince = Date.now();
+                    }
                     const what = controlType === "poe" ? "PoE" : "Port";
                     const failed = result && result.failed > 0
                         ? " " + result.failed + " failed: " + (result.results.find(function (entry) { return !entry.ok; }) || {}).error
@@ -533,12 +579,10 @@
                     switching.clear();
                     syncSwitchButtons();
                     renderList();
-                    // Read the real state again once the switch has applied it.
-                    setTimeout(function () {
-                        if (switching.size === 0 && $list.closest("body").length > 0) {
-                            loadCatalog(true);
-                        }
-                    }, 4000);
+                    // Read the real state again until the switch has applied it.
+                    if (pending.size > 0) {
+                        schedulePendingCheck();
+                    }
                 });
             }
 
@@ -640,13 +684,18 @@
                     if (canSwitch(item)) {
                         const isOn = rowIsOn(item);
                         const what = getControlType() === "poe" ? "PoE" : "the port";
+                        const waiting = pending.has(item.key);
+                        const busy = switching.has(item.key) || waiting;
+                        const title = waiting
+                            ? "Waiting for the switch to turn " + (pending.get(item.key).on ? "on " : "off ") + what
+                            : (isOn ? "Turn off " : "Turn on ") + what + " now";
                         $("<button type='button' class='red-ui-button red-ui-button-small unifi-poe-switch'></button>")
                             .toggleClass("is-on", isOn)
-                            .toggleClass("is-busy", switching.has(item.key))
-                            .prop("disabled", switching.size > 0)
-                            .attr("title", (isOn ? "Turn off " : "Turn on ") + what + " now")
-                            .attr("aria-label", (isOn ? "Turn off " : "Turn on ") + what + " now")
-                            .append($("<i class='fa'></i>").addClass(switching.has(item.key) ? "fa-circle-o-notch fa-spin" : "fa-power-off"))
+                            .toggleClass("is-busy", busy)
+                            .prop("disabled", switching.size > 0 || waiting)
+                            .attr("title", title)
+                            .attr("aria-label", title)
+                            .append($("<i class='fa'></i>").addClass(busy ? "fa-circle-o-notch fa-spin" : "fa-power-off"))
                             .appendTo($row);
                     }
                     $row.appendTo($list);

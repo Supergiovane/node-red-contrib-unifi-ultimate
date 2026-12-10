@@ -603,6 +603,37 @@ module.exports = function(RED) {
         // Ports already in the wanted state are left out; with none to change
         // nothing is written. `changed` lists the port indexes really written.
         async function applyLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra) {
+            if (typeof node.server.runDeviceExclusive === "function") {
+                return node.server.runDeviceExclusive(deviceId,
+                    () => writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra));
+            }
+            return writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra);
+        }
+
+        // The port overrides as saved in the controller's configuration
+        // (rest/device). stat/device reports the switch's state, and right
+        // after a write it can still list the old overrides until the switch
+        // has provisioned: writing on top of that list undid the previous
+        // change. Falls back to stat/device when rest/device cannot be read.
+        async function fetchSavedPortOverrides(legacySiteName, legacyDevice) {
+            try {
+                const response = await node.server.executeLegacyNetworkRequest({
+                    path: `/api/s/${encodeURIComponent(legacySiteName)}/rest/device/${encodeURIComponent(legacyDevice._id)}`,
+                    method: "GET",
+                    timeout: node.timeout
+                });
+                if (response.statusCode >= 200 && response.statusCode < 300) {
+                    const saved = extractArrayPayload(response.payload)[0];
+                    if (saved && Array.isArray(saved.port_overrides)) {
+                        return saved.port_overrides;
+                    }
+                }
+            } catch (error) {
+            }
+            return Array.isArray(legacyDevice.port_overrides) ? legacyDevice.port_overrides : [];
+        }
+
+        async function writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra) {
             if (typeof node.server.executeLegacyNetworkRequest !== "function") {
                 throw new Error("This action requires the UniFi Network legacy API helper.");
             }
@@ -614,10 +645,14 @@ module.exports = function(RED) {
 
             const officialDevice = await fetchOfficialDevice(scoped);
             const legacyDevices = await fetchLegacyDevices(legacySiteName);
-            const legacyDevice = findLegacyDevice(legacyDevices, scoped, officialDevice);
-            if (!legacyDevice || !legacyDevice._id) {
+            const statDevice = findLegacyDevice(legacyDevices, scoped, officialDevice);
+            if (!statDevice || !statDevice._id) {
                 throw new Error("Unable to resolve UniFi legacy device id.");
             }
+            const legacyDevice = {
+                ...statDevice,
+                port_overrides: await fetchSavedPortOverrides(legacySiteName, statDevice)
+            };
 
             // Feed the just-fetched (still authoritative) device into the config
             // node's port-override cache before we change anything. This keeps the

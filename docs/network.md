@@ -212,6 +212,7 @@ The **Clients Control** node switches PoE, or enables and disables the switch po
    - Ports already on (or off) are left alone, and all the ports of one switch are changed in a single write, so each switch applies the change once.
    - Turning PoE on gives back the PoE mode the port had before it was turned off: **Passthrough** on a UDB or an in-wall access point, **24V Passive**, or **Auto**. A port the node has never seen giving power gets **Auto**.
    - These buttons act through the deployed node: deploy the node first. They do not change the node's targets or action, and the node emits no message.
+   - The switch takes some seconds to apply a change. Meanwhile the port's button turns and the list is read again until the port reports the new state; if it has not changed after 45 seconds, a message names the port. Check it in UniFi (port profile, PoE budget of the switch).
    - A ticked port that is no longer on the controller, or that is not a PoE port while **Control** is **PoE**, stays in the list marked in red: untick it to remove it.
 
 ### Control and action

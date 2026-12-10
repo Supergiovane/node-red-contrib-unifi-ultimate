@@ -159,4 +159,58 @@ describe("Clients Control: switching many ports", () => {
         expect(puts).toHaveLength(1);
         expect(node.send.mock.calls[0][0].payload).toMatchObject({ total: 2, ok: 2, failed: 0 });
     });
+    // 1.1.33: stat/device keeps listing the old overrides while the switch
+    // provisions. Two commands in a row on the same switch read that stale
+    // list and the second write undid the first. The overrides are now read
+    // from rest/device (the saved configuration), one change per switch at a time.
+    test("two commands in a row on one switch keep both changes, with a stale stat/device", async () => {
+        const staleStat = [{
+            _id: "sw1",
+            mac: "aa:aa:aa:aa:aa:01",
+            port_table: [{ port_idx: 1, poe_mode: "auto" }, { port_idx: 2, poe_mode: "auto" }],
+            port_overrides: []
+        }];
+        let saved = [];
+        const puts = [];
+        const locks = new Map();
+        const server = {
+            addClient: jest.fn(),
+            removeClient: jest.fn(),
+            getLastPoeMode: jest.fn(() => ""),
+            runDeviceExclusive: (key, task) => {
+                const run = (locks.get(key) || Promise.resolve()).catch(() => {}).then(task);
+                locks.set(key, run.catch(() => {}));
+                return run;
+            },
+            executeNetworkRequest: jest.fn(async () => ({ statusCode: 404, payload: null })),
+            executeLegacyNetworkRequest: jest.fn(async ({ path, method, payload }) => {
+                await new Promise((resolve) => setTimeout(resolve, 2));
+                if (path === "/api/self/sites") {
+                    return { statusCode: 200, payload: { data: [{ _id: "site1", name: "default" }] } };
+                }
+                if (path === "/api/s/default/stat/device") {
+                    return { statusCode: 200, payload: { data: JSON.parse(JSON.stringify(staleStat)) } };
+                }
+                if (path === "/api/s/default/rest/device/sw1" && method === "GET") {
+                    return { statusCode: 200, payload: { data: [{ _id: "sw1", port_overrides: JSON.parse(JSON.stringify(saved)) }] } };
+                }
+                if (path === "/api/s/default/rest/device/sw1" && method === "PUT") {
+                    puts.push(payload.port_overrides);
+                    saved = payload.port_overrides;
+                    return { statusCode: 200, payload: { data: [] } };
+                }
+                return { statusCode: 404, payload: null };
+            })
+        };
+        const node = createNode(server);
+
+        await Promise.all([
+            node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 1 }], false, "poe"),
+            node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 2 }], false, "poe")
+        ]);
+
+        expect(puts).toHaveLength(2);
+        expect(modeOf(saved, 1)).toBe("off");
+        expect(modeOf(saved, 2)).toBe("off");
+    });
 });

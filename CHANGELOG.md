@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.33 Dec 2026
+
+- **Clients Control, fix:** some ports did not change their PoE (or port) state when several were switched one after the other, with the port buttons or with messages close together. Each change read the switch's port settings from its status, which still showed the old settings while the switch was applying the previous change, so the next write undid it. The settings are now read from the controller's saved configuration, and the changes on one switch are made one at a time, also across several Clients Control nodes.
+- **Clients Control editor:** after a port button, **All on** or **All off**, the list waits for the switch to apply the change: the port's button turns until the port reports the new state. If a port has not changed after 45 seconds, a message names it.
+
 ## 1.1.32 Dec 2026
 
 - **Clients Control, fix:** turning PoE on (**All on**, the port buttons, **Enable PoE** and `msg.payload` `true`) gives back the PoE mode the port had while it gave power, instead of always setting **Auto**. In 1.1.30 a **Passthrough** port (UDB, in-wall access points) or a **24V Passive** one was set to Auto and stopped powering its device. The mode is remembered for every port the node reads, and kept across restarts. If a port is already off because of 1.1.30, set its PoE mode again in UniFi once.
