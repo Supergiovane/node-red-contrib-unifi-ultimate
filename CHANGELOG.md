@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.34 Dec 2026
+
+- **Clients Control, PoE:** turning PoE back on now puts the port's own UniFi settings back as they were, instead of leaving a PoE mode on the port. That setting wins over the port's Ethernet port profile, so afterwards the profile no longer controlled the port's PoE. On removes the setting the node added on Off (or the whole port override, if the port had none), or gives back the PoE mode set in UniFi. Settings changed in UniFi meanwhile are kept. The original settings are kept on disk, so this works after a restart.
+- **Clients Control, PoE:** turning PoE off on a port without its own settings adds only the PoE mode. Up to 1.1.33 it also fixed STP, link negotiation and port security on that port, over the port profile. Ports switched by earlier versions get these settings removed the next time the node turns their PoE back on.
+- **Clients Control, PoE passthrough:** the PoE out port of an in-wall access point or a UDB now shows whether it is on (the green button) and follows a change in the editor; before it always looked off. Turning PoE on there gives back **Passthrough**, also on a port the node never saw on (before it wrote **Auto**, which UniFi does not offer on such a port). A port whose passthrough UniFi does not let you turn off reports an error on **Off**, without stopping the other ports.
+- **UniFi Network 11:** checked on Network 11.1.61 with cameras on several switches. Network 11 no longer answers the request that reads a switch's saved port settings (added in 1.1.33); the node reads them from the switch status, which on Network 11 shows a change at once.
+- **Clients Control, fix:** a port change made just before a redeploy or a Node-RED stop is now saved. Before, the change could be lost, and with it the port configuration that **Enable port** and PoE **On** put back.
+- **Help:** the node help and the documentation explain what the node changes in the port's UniFi settings, and what stays.
+
 ## 1.1.33 Dec 2026
 
 - **Clients Control, fix:** some ports did not change their PoE (or port) state when several were switched one after the other, with the port buttons or with messages close together. Each change read the switch's port settings from its status, which still showed the old settings while the switch was applying the previous change, so the next write undid it. The settings are now read from the controller's saved configuration, and the changes on one switch are made one at a time, also across several Clients Control nodes.

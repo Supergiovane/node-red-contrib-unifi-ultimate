@@ -210,7 +210,7 @@ The **Clients Control** node switches PoE, or enables and disables the switch po
    - The <i class="fa fa-power-off"></i> button on each port turns it on or off right away: PoE with **Control** set to **PoE**, the whole port with **Enable/Disable port**. The icon is green when the port is on.
    - **All on** and **All off** turn on or off right away every port shown in the list, ticked or not, after asking for confirmation. Filter the list first to switch only some ports. With **Enable/Disable port**, **All off** can also disable the uplink and cut off the network, Node-RED and the controller included.
    - Ports already on (or off) are left alone, and all the ports of one switch are changed in a single write, so each switch applies the change once.
-   - Turning PoE on gives back the PoE mode the port had before it was turned off: **Passthrough** on a UDB or an in-wall access point, **24V Passive**, or **Auto**. A port the node has never seen giving power gets **Auto**.
+   - Turning PoE on puts back the port's own settings from before the node turned it off: see [PoE and the port's settings in UniFi](#poe-and-the-ports-settings-in-unifi).
    - These buttons act through the deployed node: deploy the node first. They do not change the node's targets or action, and the node emits no message.
    - The switch takes some seconds to apply a change. Meanwhile the port's button turns and the list is read again until the port reports the new state; if it has not changed after 45 seconds, a message names the port. Check it in UniFi (port profile, PoE budget of the switch).
    - A ticked port that is no longer on the controller, or that is not a PoE port while **Control** is **PoE**, stays in the list marked in red: untick it to remove it.
@@ -228,6 +228,18 @@ The **Clients Control** node switches PoE, or enables and disables the switch po
 | --- | --- |
 | PoE | **POE controlled by msg.payload** (`true` on, `false` off), **Enable PoE**, **Disable PoE**, **Power Cycle**, **Emit Power Consumption** (one target only) |
 | Enable/Disable port | **Port controlled by msg.payload** (`true` enables, `false` disables), **Enable port**, **Disable port** |
+
+### PoE and the port's settings in UniFi
+
+UniFi switches PoE only through the PoE mode in the port's own settings (in UniFi, the switch's **Port Manager**), and that setting wins over the port's Ethernet port profile. The node keeps it only while PoE is off:
+
+- **Off** sets the port's PoE mode to **Off**. A port with no settings of its own gets only that, nothing else.
+- **On**, after the node turned PoE off, puts the port's settings back as they were: it removes what the node added, or gives back the PoE mode set in UniFi (**Passthrough** on a UDB or an in-wall access point, **24V Passive**...). The node keeps the original settings in a file in the Node-RED user directory, so this works after a restart too. Settings changed in UniFi meanwhile are kept.
+- **On**, on a port turned off elsewhere (in UniFi, or by its port profile), has to set a PoE mode: the one the port last had while giving power, or **Auto** if the node never saw it on. That setting stays on the port: remove it in UniFi if the port should follow its profile again.
+- While the node keeps PoE off on a port, changing the PoE setting of that port's profile does not affect the port.
+- **PoE passthrough ports** (the PoE out of an in-wall access point or a UDB) are in the list and work the same way: Off sets **Off**, On gives back **Passthrough**. A port whose passthrough cannot be turned off in UniFi reports an error on Off; the other ports are switched anyway.
+- Ports switched by version 1.1.33 or earlier carry settings the node created, which also fixed STP, link negotiation and port security. They are removed the next time the node turns that port's PoE back on.
+- **Power Cycle** changes no setting: it uses UniFi's own power cycle action.
 
 ### Result
 

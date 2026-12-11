@@ -1190,7 +1190,7 @@
     <p><b>Connection</b> selects the shared UniFi Network config node.</p>
     <p><b>Control</b> chooses what is controlled on each target port:</p>
     <ul>
-        <li><code>PoE</code> — controls Power-over-Ethernet on the port (the attached device keeps its link but loses/gains power).</li>
+        <li><code>PoE</code> — controls Power-over-Ethernet on the port (the attached device keeps its link but loses/gains power). See <b>PoE and the port's settings in UniFi</b> below for what the node changes on the controller.</li>
         <li><code>Enable/Disable port</code> — administratively enables or disables the whole switch port, exactly like the UniFi <em>Port State</em> toggle. Disabling cuts <em>all</em> traffic and PoE on that port, disconnecting whatever is attached. Implemented through the UniFi port override <code>forward</code> field (verified against the controller): Disable sets <code>forward=disabled</code> and preserves the rest of the port config. Enable acts only on a disabled port (an already-enabled port is left untouched): it re-enables a disabled port and restores its full configuration. The config node keeps a persistent cache of each port's last known <em>enabled</em> override (seeded at startup, refreshed on every device read and saved to disk so it survives restarts), and enable restores that whole snapshot — so the VLAN and every other property come back exactly as they were. If the port has never been seen enabled it falls back to a best-effort revert: <code>forward=all</code>, <code>tagged_vlan_mgmt=auto</code>, <code>port_security_enabled=false</code> and the site default native network.</li>
     </ul>
     <p><b>Action</b> is applied to <em>every</em> target in the list, and its choices depend on <b>Control</b>:</p>
@@ -1198,16 +1198,26 @@
         <li><b>PoE:</b> <code>POE controlled by msg.payload</code> (<code>true</code> enables, <code>false</code> disables), <code>Enable PoE</code>, <code>Disable PoE</code>, <code>Power Cycle</code>, and <code>Emit Power Consumption</code> (single target only).</li>
         <li><b>Enable/Disable port:</b> <code>Port controlled by msg.payload</code> (<code>true</code> enables the port, <code>false</code> disables it), <code>Enable port</code>, and <code>Disable port</code>.</li>
     </ul>
-    <p><b>Ports</b> lists every port of every UniFi switch (and gateway with switch ports), read when the editor opens. With <b>Control</b> set to <code>PoE</code> only PoE-capable ports are listed; with <code>Enable/Disable port</code> all ports are listed.</p>
+    <p><b>Ports</b> lists every port of every UniFi switch (and gateway with switch ports, and access point or UDB with a PoE out port), read when the editor opens. With <b>Control</b> set to <code>PoE</code> only PoE-capable ports are listed; with <code>Enable/Disable port</code> all ports are listed.</p>
     <ul>
         <li>The text field filters by client name, switch name or port (for example <code>port 5</code> or <code>p5</code>).</li>
         <li><b>All</b> / <b>Selected</b> / <b>Not selected</b> choose which ports are shown.</li>
         <li><b>Client</b> shows each port by the client or UniFi device connected to it; <b>Switch + port</b> shows it by switch name and port number.</li>
         <li><b>Select all</b> and <b>Unselect all</b> act on the ports currently shown, so filter first to tick a group.</li>
-        <li>The <i class="fa fa-power-off"></i> button on each port turns it on or off right away (PoE, or the whole port with <code>Enable/Disable port</code>). <b>All on</b> and <b>All off</b> do the same, after a confirmation, on every port shown in the list, ticked or not. Ports already in that state are left alone, each switch gets one write for all its ports, and PoE comes back in the mode the port had before (Passthrough, 24V Passive or Auto). They act through the deployed node, so deploy it first.</li>
+        <li>The <i class="fa fa-power-off"></i> button on each port turns it on or off right away (PoE, or the whole port with <code>Enable/Disable port</code>). <b>All on</b> and <b>All off</b> do the same, after a confirmation, on every port shown in the list, ticked or not. Ports already in that state are left alone, each switch gets one write for all its ports, and turning PoE on puts back the port's own settings (see below). They act through the deployed node, so deploy it first.</li>
         <li>The <i class="fa fa-refresh"></i> button reads the ports again from the controller.</li>
         <li>Below the list, <b>PoE power of the selected ports</b> adds up the PoE draw of the ticked ports, as read when the list was loaded.</li>
         <li>A ticked port that is no longer on the controller, or that is not PoE-capable while <b>Control</b> is <code>PoE</code>, stays in the list marked in red: untick it to remove it.</li>
+    </ul>
+    <p><b>PoE and the port's settings in UniFi.</b> UniFi switches PoE only through the PoE mode in the port's own settings (the port override, set in UniFi under the switch's <em>Port Manager</em>), and that setting wins over the port's Ethernet port profile. The node therefore keeps it only while PoE is off:</p>
+    <ul>
+        <li><b>Off</b> sets the port's PoE mode to <code>Off</code>. A port with no settings of its own gets only that, nothing else.</li>
+        <li><b>On</b>, after the node turned PoE off, puts the port's settings back as they were: it removes what the node added, or gives back the PoE mode set in UniFi (Passthrough, 24V Passive...). The node keeps the port's original settings in a file in the Node-RED user directory, so this works after a restart too. Settings changed in UniFi meanwhile are kept.</li>
+        <li><b>On</b>, on a port turned off elsewhere (in UniFi, or by its port profile), has to set a PoE mode: the one the port last had while giving power, or <code>Auto</code> if the node never saw it on. That setting stays on the port; remove it in UniFi if the port should follow its profile again.</li>
+        <li>While the node keeps PoE off on a port, changing the PoE setting of that port's profile does not affect the port.</li>
+        <li><b>PoE passthrough ports</b> (the PoE out of an in-wall access point or a UDB) work the same way: Off sets <code>Off</code>, On gives back <code>Passthrough</code>. A port whose passthrough cannot be turned off in UniFi reports an error on Off, and the other ports are switched anyway.</li>
+        <li>Ports switched by version 1.1.33 or earlier carry settings the node created (they also fixed STP, link negotiation and port security). They are removed the next time the node turns that port's PoE back on.</li>
+        <li><code>Power Cycle</code> changes no setting: it uses UniFi's own power cycle action.</li>
     </ul>
     <p><b>Power poll interval</b> for emit action is configured globally in <code>Unifi Network Config</code>. This node does not run its own timer.</p>
     <p>Request timeout is handled automatically by the node.</p>

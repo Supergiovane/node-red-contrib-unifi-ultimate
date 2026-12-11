@@ -170,25 +170,29 @@ module.exports = function(RED) {
             }
         }
 
+        function savePortOverrideCacheNow() {
+            try {
+                const entries = {};
+                node.portOverrideCache.forEach((value, key) => {
+                    entries[key] = value;
+                });
+                fs.writeFileSync(
+                    node.portOverrideCacheFile,
+                    JSON.stringify({ version: PORT_OVERRIDE_CACHE_VERSION, entries }),
+                    "utf8"
+                );
+            } catch (error) {
+                // Persistence is best-effort; the in-memory cache still works.
+            }
+        }
+
         function schedulePortOverrideCacheSave() {
             if (node.portOverrideCacheSaveTimer || node.isClosing) {
                 return;
             }
             node.portOverrideCacheSaveTimer = setTimeout(() => {
                 node.portOverrideCacheSaveTimer = null;
-                try {
-                    const entries = {};
-                    node.portOverrideCache.forEach((value, key) => {
-                        entries[key] = value;
-                    });
-                    fs.writeFileSync(
-                        node.portOverrideCacheFile,
-                        JSON.stringify({ version: PORT_OVERRIDE_CACHE_VERSION, entries }),
-                        "utf8"
-                    );
-                } catch (error) {
-                    // Persistence is best-effort; the in-memory cache still works.
-                }
+                savePortOverrideCacheNow();
             }, PORT_OVERRIDE_CACHE_SAVE_DEBOUNCE_MS);
             if (typeof node.portOverrideCacheSaveTimer.unref === "function") {
                 node.portOverrideCacheSaveTimer.unref();
@@ -248,6 +252,33 @@ module.exports = function(RED) {
             const key = portOverrideCacheKey(deviceMac, portIdx);
             const value = key ? node.portOverrideCache.get(`${key}|poe`) : null;
             return value && value.poeMode ? value.poeMode : "";
+        };
+
+        // The port's own settings from before a Clients Control node turned
+        // its PoE off: whether it had an override, and its poe_mode key. Turning
+        // PoE on puts them back (removing what the node added) instead of
+        // leaving a PoE mode on the port, which would win over its port
+        // profile. Kept under `${mac}|${portIdx}|poeorig`, persisted.
+        node.rememberPoeOriginal = (deviceMac, portIdx, record) => {
+            const key = portOverrideCacheKey(deviceMac, portIdx);
+            if (!key || !record || typeof record !== "object") {
+                return;
+            }
+            node.portOverrideCache.set(`${key}|poeorig`, JSON.parse(JSON.stringify(record)));
+            schedulePortOverrideCacheSave();
+        };
+
+        node.getPoeOriginal = (deviceMac, portIdx) => {
+            const key = portOverrideCacheKey(deviceMac, portIdx);
+            const value = key ? node.portOverrideCache.get(`${key}|poeorig`) : null;
+            return value && typeof value === "object" ? JSON.parse(JSON.stringify(value)) : null;
+        };
+
+        node.forgetPoeOriginal = (deviceMac, portIdx) => {
+            const key = portOverrideCacheKey(deviceMac, portIdx);
+            if (key && node.portOverrideCache.delete(`${key}|poeorig`)) {
+                schedulePortOverrideCacheSave();
+            }
         };
 
         // Refresh the cache from a freshly fetched legacy device. Only ports that
@@ -2182,6 +2213,10 @@ module.exports = function(RED) {
             const clientsByPortIdx = new Map();
             const legacyPortPowerByIdx = new Map();
             const legacyPoeCapableIdx = new Set();
+            // PoE on/off from the legacy port_table, for ports the official
+            // API gives no "poe" object (the PoE passthrough port of an
+            // in-wall access point or a UDB): on unless poe_mode is "off".
+            const legacyPoeEnabledByIdx = new Map();
             function matchesSelectedDevice(attachment) {
                 if (!attachment || attachment.siteId !== scopedDevice.siteId) {
                     return false;
@@ -2327,6 +2362,10 @@ module.exports = function(RED) {
                     }
                     if (legacyPort && (legacyPort.port_poe === true || Number(legacyPort.poe_caps) > 0)) {
                         legacyPoeCapableIdx.add(idx);
+                        const legacyPoeMode = normalizeString(legacyPort.poe_mode);
+                        if (legacyPoeMode) {
+                            legacyPoeEnabledByIdx.set(idx, legacyPoeMode === "off" ? "off" : "on");
+                        }
                     }
                 });
 
@@ -2412,6 +2451,7 @@ module.exports = function(RED) {
                         ? Math.round(mergedPowerW * 1000) / 1000
                         : undefined,
                     poeCapable: port.poeCapable === true || legacyPoeCapableIdx.has(port.idx),
+                    poeEnabled: port.poeEnabled || legacyPoeEnabledByIdx.get(port.idx) || "",
                     connectedClients,
                     connectedClientNames,
                     connectedClientCount: connectedClients.length
@@ -3737,8 +3777,11 @@ module.exports = function(RED) {
                 node.stopSimpleMonitorScheduler();
                 node.clearMonitorLocalSession();
                 if (node.portOverrideCacheSaveTimer) {
+                    // Write the pending change now: a redeploy right after a
+                    // PoE change must not lose the port's original settings.
                     clearTimeout(node.portOverrideCacheSaveTimer);
                     node.portOverrideCacheSaveTimer = null;
+                    savePortOverrideCacheNow();
                 }
                 node.nodeClients = [];
                 node.powerObserverNodeState.clear();

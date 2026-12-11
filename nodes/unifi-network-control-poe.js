@@ -17,9 +17,136 @@ const {
     sendWithPayload
 } = require("./utils/common-utils");
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+// How long a PoE "on" written by removing the port's poe_mode key is trusted
+// over stat/device, which keeps reporting the old mode while the switch
+// provisions.
+const RECENT_POE_ON_TTL_MS = 90000;
+// Ports whose PoE was turned on by removing the poe_mode key: `${mac}|${idx}`
+// -> { mode, until }. Shared by every node: a MAC names one switch.
+const recentPoeOn = new Map();
 
 function normalizeString(value) {
     return String(value || "").trim();
+}
+
+function hasOwn(object, key) {
+    return Boolean(object) && Object.prototype.hasOwnProperty.call(object, key);
+}
+
+// JSON with sorted keys, to compare two overrides whatever their key order.
+function stableStringify(value) {
+    if (Array.isArray(value)) {
+        return `[${value.map(stableStringify).join(",")}]`;
+    }
+    if (value && typeof value === "object") {
+        return `{${Object.keys(value).sort().filter((key) => value[key] !== undefined)
+            .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+    }
+    return JSON.stringify(value === undefined ? null : value);
+}
+
+function findOverride(overrides, portIdx) {
+    return (Array.isArray(overrides) ? overrides : []).find((port) => Number(port && port.port_idx) === portIdx) || null;
+}
+
+// Up to 1.1.33 turning PoE off on a port without an override created one
+// with this fixed set of keys, which also pinned STP, link negotiation and
+// port security over the port profile. Network 11 stores such an override
+// with forward "all" and the site's default LAN as native network added
+// (checked on 11.1.61). With those values only, the override was made by
+// the node (UniFi's own editor writes many more keys), so the port had none
+// before. Another native network is a real setting: not the node's.
+const LEGACY_NODE_POE_OVERRIDE_KEYS = new Set([
+    "port_idx", "portconf_id", "poe_mode", "port_security_mac_address", "stp_port_mode", "autoneg", "port_security_enabled",
+    "forward", "native_networkconf_id"
+]);
+
+function isLegacyNodePoeOverride(override, defaultNativeId) {
+    return Boolean(override)
+        && Object.keys(override).every((key) => LEGACY_NODE_POE_OVERRIDE_KEYS.has(key))
+        && hasOwn(override, "poe_mode")
+        && override.stp_port_mode === true
+        && override.autoneg === true
+        && override.port_security_enabled === false
+        && Array.isArray(override.port_security_mac_address)
+        && override.port_security_mac_address.length === 0
+        && (!hasOwn(override, "forward") || override.forward === "all")
+        && (!hasOwn(override, "native_networkconf_id")
+            || (Boolean(defaultNativeId) && override.native_networkconf_id === defaultNativeId));
+}
+
+// The bits of a port's poe_caps, as UniFi's own port editor reads them.
+const POE_CAPS = {
+    POE: 1,
+    POE_PLUS: 2,
+    PASSIVE_24V: 4,
+    PASSTHROUGH_OPTIONAL: 8,
+    PASSTHROUGH_ONLY: 16,
+    POE_PLUS_PLUS: 32,
+    POE_PLUS_PLUS_PLUS: 64
+};
+
+function hasPoeCap(port, bit) {
+    return ((Number(port && port.poe_caps) || 0) & bit) === bit;
+}
+
+// UniFi offers "off" on every PoE port except those whose passthrough cannot
+// be turned off.
+function canTurnPoeOff(port) {
+    return !hasPoeCap(port, POE_CAPS.PASSTHROUGH_ONLY);
+}
+
+// The mode PoE On writes when the node never saw the port giving power: the
+// one UniFi offers on that port. A PoE passthrough port (the PoE out of an
+// in-wall access point, of a UDB) has no "auto".
+function defaultPoeOnMode(port) {
+    const caps = Number(port && port.poe_caps) || 0;
+    if (!caps || [POE_CAPS.POE, POE_CAPS.POE_PLUS, POE_CAPS.POE_PLUS_PLUS, POE_CAPS.POE_PLUS_PLUS_PLUS].some((bit) => hasPoeCap(port, bit))) {
+        return "auto";
+    }
+    if (hasPoeCap(port, POE_CAPS.PASSTHROUGH_OPTIONAL) || hasPoeCap(port, POE_CAPS.PASSTHROUGH_ONLY)) {
+        return "passthrough";
+    }
+    if (hasPoeCap(port, POE_CAPS.PASSIVE_24V)) {
+        return "pasv24";
+    }
+    return "auto";
+}
+
+function recentPoeOnKey(deviceMac, portIdx) {
+    const mac = normalizeString(deviceMac).toLowerCase();
+    return mac ? `${mac}|${portIdx}` : "";
+}
+
+function noteRecentPoeOn(deviceMac, portIdx, mode) {
+    const key = recentPoeOnKey(deviceMac, portIdx);
+    if (key) {
+        recentPoeOn.set(key, { mode: normalizeString(mode) || "auto", until: Date.now() + RECENT_POE_ON_TTL_MS });
+    }
+}
+
+function getRecentPoeOn(deviceMac, portIdx) {
+    const key = recentPoeOnKey(deviceMac, portIdx);
+    const entry = key ? recentPoeOn.get(key) : null;
+    if (!entry) {
+        return "";
+    }
+    if (entry.until < Date.now()) {
+        recentPoeOn.delete(key);
+        return "";
+    }
+    return entry.mode;
+}
+
+// The PoE mode the controller's saved configuration gives the port: its own
+// poe_mode key wins; without one, a port this node has just turned on by
+// removing the key counts as on; otherwise the switch's report.
+function configuredPoeMode(existing, sourcePort, deviceMac, portIdx) {
+    const own = normalizeString(existing && existing.poe_mode);
+    if (own) {
+        return own;
+    }
+    return getRecentPoeOn(deviceMac, portIdx) || normalizeString(sourcePort && sourcePort.poe_mode);
 }
 
 function normalizeIdentifierKey(value) {
@@ -532,7 +659,7 @@ module.exports = function(RED) {
             }) || null;
         }
 
-        function buildPortOverrides(device, portIdx, patch) {
+        function buildPortOverrides(device, portIdx, patch, commits, errors) {
             const sourceOverrides = Array.isArray(device && device.port_overrides)
                 ? device.port_overrides
                 : [];
@@ -549,7 +676,27 @@ module.exports = function(RED) {
             // live port_table entry and the whole device are passed too so callers
             // can read state the override does not carry (e.g. the device MAC used
             // to look up the remembered pre-disable override).
-            const resolvedPatch = typeof patch === "function" ? patch(existing || null, sourcePort || null, device) : patch;
+            let resolvedPatch = typeof patch === "function" ? patch(existing || null, sourcePort || null, device) : patch;
+            // `__commit` runs once the write is saved (or when nothing had to be
+            // written): it receives the saved port overrides. `__minimalNew`
+            // creates a missing override with only port_idx (and the port's
+            // profile), so it pins nothing else over the port profile.
+            // `__error` refuses the change for this port only.
+            let minimalNew = false;
+            if (resolvedPatch && typeof resolvedPatch === "object") {
+                const { __commit, __minimalNew, __error, ...rest } = resolvedPatch;
+                if (__error) {
+                    if (errors instanceof Map) {
+                        errors.set(portIdx, __error);
+                    }
+                    return portOverrides;
+                }
+                if (typeof __commit === "function" && Array.isArray(commits)) {
+                    commits.push(__commit);
+                }
+                minimalNew = __minimalNew === true;
+                resolvedPatch = rest;
+            }
             if (!resolvedPatch || Object.keys(resolvedPatch).length === 0) {
                 return portOverrides;
             }
@@ -579,6 +726,15 @@ module.exports = function(RED) {
                 return portOverrides;
             }
 
+            if (minimalNew) {
+                portOverrides.push({
+                    port_idx: portIdx,
+                    ...(sourcePort && sourcePort.portconf_id ? { portconf_id: sourcePort.portconf_id } : {}),
+                    ...resolvedPatch
+                });
+                return portOverrides;
+            }
+
             portOverrides.push({
                 port_idx: portIdx,
                 portconf_id: sourcePort && sourcePort.portconf_id,
@@ -592,7 +748,11 @@ module.exports = function(RED) {
         }
 
         async function applyLegacyPortOverridePatch(deviceId, scoped, portIdx, patch, statusText, metaExtra) {
-            return applyLegacyPortOverridePatches(deviceId, scoped, [{ portIdx, patch }], statusText, metaExtra);
+            const result = await applyLegacyPortOverridePatches(deviceId, scoped, [{ portIdx, patch }], statusText, metaExtra);
+            if (result.failed && result.failed.has(portIdx)) {
+                throw new Error(result.failed.get(portIdx));
+            }
+            return result;
         }
 
         // Shared path for the legacy REST device update used by both PoE mode
@@ -614,7 +774,9 @@ module.exports = function(RED) {
         // (rest/device). stat/device reports the switch's state, and right
         // after a write it can still list the old overrides until the switch
         // has provisioned: writing on top of that list undid the previous
-        // change. Falls back to stat/device when rest/device cannot be read.
+        // change. Falls back to stat/device when rest/device cannot be read:
+        // Network 11 answers 404 to this GET (the PUT still works), and its
+        // stat/device lists a write's overrides at once (checked on 11.1.61).
         async function fetchSavedPortOverrides(legacySiteName, legacyDevice) {
             try {
                 const response = await node.server.executeLegacyNetworkRequest({
@@ -669,14 +831,26 @@ module.exports = function(RED) {
             const path = `/api/s/${encodeURIComponent(legacySiteName)}/rest/device/${encodeURIComponent(legacyDevice._id)}`;
             let portOverrides = Array.isArray(legacyDevice.port_overrides) ? legacyDevice.port_overrides.map((port) => ({ ...port })) : [];
             const changed = [];
+            const commits = [];
+            // Port index -> why that port was left out (`failed`).
+            const failed = new Map();
             const overrideOf = (list, idx) => JSON.stringify(list.find((port) => Number(port && port.port_idx) === idx) || null);
             for (const item of items) {
-                const next = buildPortOverrides({ ...legacyDevice, port_overrides: portOverrides }, item.portIdx, item.patch);
+                const next = buildPortOverrides({ ...legacyDevice, port_overrides: portOverrides }, item.portIdx, item.patch, commits, failed);
                 if (overrideOf(next, item.portIdx) !== overrideOf(portOverrides, item.portIdx)) {
                     changed.push(item.portIdx);
                 }
                 portOverrides = next;
             }
+            const runCommits = (savedOverrides) => {
+                commits.forEach((commit) => {
+                    try {
+                        commit(savedOverrides);
+                    } catch (error) {
+                        // Bookkeeping only; the write itself succeeded.
+                    }
+                });
+            };
             const meta = (extra) => buildMetadata(deviceId, undefined, items.length === 1 ? items[0].portIdx : undefined, {
                 source: "legacy-port-overrides",
                 method: extra ? "NONE" : "PUT",
@@ -686,7 +860,8 @@ module.exports = function(RED) {
                 ...(metaExtra || {})
             });
             if (changed.length === 0) {
-                return { response: { statusCode: 200, payload: null }, metadata: meta(true), changed };
+                runCommits(portOverrides);
+                return { response: { statusCode: 200, payload: null }, metadata: meta(true), changed, failed };
             }
             setNodeStatus({ fill: "blue", shape: "dot", text: statusText });
 
@@ -707,30 +882,109 @@ module.exports = function(RED) {
                 throw new Error(`Port override request failed (${response.statusCode})${errorDetail ? `: ${errorDetail}` : ""}.`);
             }
 
-            return { response, metadata: meta(false), changed };
+            // The controller answers with the saved device; fall back to what
+            // was sent when the answer does not carry it.
+            const savedDevice = extractArrayPayload(response.payload)[0];
+            runCommits(savedDevice && Array.isArray(savedDevice.port_overrides) ? savedDevice.port_overrides : portOverrides);
+
+            return { response, metadata: meta(false), changed, failed };
         }
 
-        // The PoE override patch for one port. Turning PoE on restores the mode
-        // the port had while it gave power (passthrough, pasv24...), "auto"
-        // only when it was never seen on: forcing "auto" turned passthrough
-        // ports (UDB, in-wall access points) off. A port already in the wanted
-        // state gets no patch.
-        function poePatch(action, portIdx) {
+        function callServer(method, ...args) {
+            if (node.server && typeof node.server[method] === "function") {
+                try {
+                    return node.server[method](...args);
+                } catch (error) {
+                    return undefined;
+                }
+            }
+            return undefined;
+        }
+
+        // The PoE patch for one port. UniFi has no other way to switch PoE than
+        // a poe_mode key in the port's override, and that key wins over the
+        // port profile, so the node leaves it there only while PoE is off:
+        // - Off: sets poe_mode "off". A port without an override gets one with
+        //   only port_idx and poe_mode. The port's own settings from before
+        //   (override or not, poe_mode key or not) are kept, persisted.
+        // - On after the node's Off: puts those settings back: removes the
+        //   override the node created, or the poe_mode key it added, or gives
+        //   back the poe_mode the user had set.
+        // - On a port turned off elsewhere (in UniFi, by its profile): writes
+        //   the mode the port last had while giving power (passthrough,
+        //   pasv24...); when it was never seen on, the mode UniFi offers on
+        //   it ("auto", "passthrough" on a PoE passthrough port). That key stays.
+        // - Off where UniFi does not offer it (fixed passthrough) fails for
+        //   that port only.
+        // A port already in the wanted state gets no patch. `defaultNativeId`
+        // (the site's default LAN) tells an override of 1.1.33 or earlier.
+        function poePatch(action, portIdx, defaultNativeId) {
             return (existing, sourcePort, device) => {
-                const current = normalizeString((existing && existing.poe_mode) || (sourcePort && sourcePort.poe_mode));
+                const mac = normalizeString(device && device.mac).toLowerCase();
+                const current = configuredPoeMode(existing, sourcePort, mac, portIdx);
                 if (action.poeMode === "off") {
-                    return current === "off" ? {} : { poe_mode: "off" };
+                    if (current === "off") {
+                        return {};
+                    }
+                    if (!canTurnPoeOff(sourcePort)) {
+                        return { __error: "UniFi does not allow turning PoE off on this port (fixed PoE passthrough)." };
+                    }
+                    // An override created by 1.1.33 or earlier counts as none.
+                    const userOverride = existing && !isLegacyNodePoeOverride(existing, defaultNativeId) ? existing : null;
+                    const record = {
+                        hadOverride: Boolean(userOverride),
+                        hadPoeMode: hasOwn(userOverride, "poe_mode"),
+                        poeMode: hasOwn(userOverride, "poe_mode") ? userOverride.poe_mode : undefined,
+                        mode: current || "auto"
+                    };
+                    return {
+                        poe_mode: "off",
+                        __minimalNew: true,
+                        __commit: (savedOverrides) => {
+                            if (!record.hadOverride) {
+                                // What the node wrote, to recognize it untouched later.
+                                record.written = findOverride(savedOverrides, portIdx);
+                            }
+                            callServer("rememberPoeOriginal", mac, portIdx, record);
+                        }
+                    };
                 }
-                if (action.poeMode !== "auto") {
-                    return current === action.poeMode ? {} : { poe_mode: action.poeMode };
-                }
+
+                const turnedOn = (mode) => () => {
+                    callServer("forgetPoeOriginal", mac, portIdx);
+                    noteRecentPoeOn(mac, portIdx, mode);
+                };
                 if (current && current !== "off") {
-                    return {};
+                    // Already on, maybe turned on in UniFi: its settings stay
+                    // as they are, and an older record is dropped.
+                    return { __commit: () => callServer("forgetPoeOriginal", mac, portIdx) };
                 }
-                const remembered = device && node.server && typeof node.server.getLastPoeMode === "function"
-                    ? node.server.getLastPoeMode(device.mac, portIdx)
-                    : "";
-                return { poe_mode: remembered || "auto" };
+                const original = mac ? callServer("getPoeOriginal", mac, portIdx) : null;
+                if (original && existing) {
+                    if (!original.hadOverride && original.written && stableStringify(existing) === stableStringify(original.written)) {
+                        return { __removeOverride: true, __commit: turnedOn(original.mode) };
+                    }
+                    // Changed in UniFi meanwhile, or the user's own override:
+                    // only the poe_mode key goes back as it was.
+                    const restored = { ...existing };
+                    if (original.hadPoeMode) {
+                        restored.poe_mode = original.poeMode;
+                    } else {
+                        delete restored.poe_mode;
+                    }
+                    const leftover = Object.keys(restored).filter((key) => key !== "port_idx" && key !== "portconf_id");
+                    if (!original.hadOverride && leftover.length === 0) {
+                        return { __removeOverride: true, __commit: turnedOn(original.mode) };
+                    }
+                    return { __replaceOverride: restored, __commit: turnedOn(normalizeString(restored.poe_mode) || original.mode) };
+                }
+                const remembered = mac ? normalizeString(callServer("getLastPoeMode", mac, portIdx)) : "";
+                if (!original && isLegacyNodePoeOverride(existing, defaultNativeId)) {
+                    // Turned off by 1.1.33 or earlier: the port had no override.
+                    return { __removeOverride: true, __commit: turnedOn(remembered) };
+                }
+                const mode = remembered || defaultPoeOnMode(sourcePort);
+                return { poe_mode: mode, __minimalNew: true, __commit: turnedOn(mode) };
             };
         }
 
@@ -739,7 +993,7 @@ module.exports = function(RED) {
                 deviceId,
                 scoped,
                 portIdx,
-                poePatch(action, portIdx),
+                poePatch(action, portIdx, await fetchDefaultNativeNetworkId(scoped)),
                 `${action.poeMode} p${portIdx}`,
                 {
                     action: action.payloadAction,
@@ -1104,11 +1358,14 @@ module.exports = function(RED) {
             for (const [deviceId, group] of groups) {
                 try {
                     const items = [];
+                    const defaultNativeId = effectiveAction.type === "poeMode"
+                        ? await fetchDefaultNativeNetworkId(group.scoped)
+                        : "";
                     for (const entry of group.items) {
                         items.push({
                             portIdx: entry.portIdx,
                             patch: effectiveAction.type === "poeMode"
-                                ? poePatch(effectiveAction, entry.portIdx)
+                                ? poePatch(effectiveAction, entry.portIdx, defaultNativeId)
                                 : await portForwardPatch(group.scoped, entry.portIdx, effectiveAction)
                         });
                     }
@@ -1124,6 +1381,10 @@ module.exports = function(RED) {
                             : { forward: effectiveAction.forward === "disabled" ? "disabled" : "all" })
                     });
                     group.items.forEach((entry) => {
+                        if (result.failed && result.failed.has(entry.portIdx)) {
+                            entry.outcome.error = new Error(result.failed.get(entry.portIdx));
+                            return;
+                        }
                         entry.outcome.ok = true;
                         entry.outcome.result = result;
                         entry.outcome.changed = result.changed.includes(entry.portIdx);
