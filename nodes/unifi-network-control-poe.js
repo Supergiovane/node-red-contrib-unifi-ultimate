@@ -529,7 +529,9 @@ module.exports = function(RED) {
             return Math.abs(previous - next) >= 0.001;
         }
 
-        async function fetchSelectedPortSummary(deviceId, portIdx) {
+        // `shared` lets the targets of one message read the client list and
+        // the site's devices once, instead of once per target.
+        async function fetchSelectedPortSummary(deviceId, portIdx, shared) {
             if (!node.server || typeof node.server.fetchDevicePorts !== "function") {
                 return {
                     selectedPort: null,
@@ -538,7 +540,7 @@ module.exports = function(RED) {
             }
 
             try {
-                const ports = await node.server.fetchDevicePorts(deviceId);
+                const ports = await node.server.fetchDevicePorts(deviceId, shared);
                 if (!Array.isArray(ports)) {
                     return {
                         selectedPort: null,
@@ -1487,6 +1489,7 @@ module.exports = function(RED) {
             const effectiveAction = resolveActionFromMessage(action, msg);
 
             const results = [];
+            const sharedLookups = {};
             for (const outcome of await applyActionToTargets(targets, effectiveAction)) {
                 if (!outcome.ok) {
                     results.push(buildTargetResult(outcome.target, effectiveAction, false, null, outcome.error));
@@ -1494,7 +1497,7 @@ module.exports = function(RED) {
                 }
                 let powerSnapshot = null;
                 try {
-                    powerSnapshot = await fetchSelectedPortSummary(resolveDeviceId(outcome.target.deviceId), resolvePortIdx(outcome.target.portIdx));
+                    powerSnapshot = await fetchSelectedPortSummary(resolveDeviceId(outcome.target.deviceId), resolvePortIdx(outcome.target.portIdx), sharedLookups);
                 } catch (error) {
                     // The action succeeded; the power reading is only extra detail.
                 }

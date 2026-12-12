@@ -17,6 +17,7 @@ const {
     applyPortToHost,
     buildQueryString,
     doRequest,
+    createRequestGate,
     buildRequestHeaders,
     buildRequestBody,
     extractNetworkData,
@@ -52,6 +53,15 @@ module.exports = function(RED) {
     // Sentinel stored for a port that was enabled but had no override at all, so
     // re-enabling knows to remove the override we added (instead of restoring one).
     const PORT_OVERRIDE_NONE = { __noOverride: true };
+    // Requests one connection sends to the controller at the same time. In
+    // 1.1.34 three Clients Control nodes reading their switches' ports
+    // together sent over a thousand at once, and UniFi OS answered 502 to
+    // most of them, the reads of a PoE change included.
+    const MAX_PARALLEL_REQUESTS = 6;
+    // UniFi OS answers 502/503/504 for a moment when the Network application
+    // is busy: a read (GET) is tried again after these pauses.
+    const RETRYABLE_READ_STATUS = new Set([502, 503, 504]);
+    const READ_RETRY_DELAYS_MS = [300, 1000];
 
     function portOverrideCacheKey(deviceMac, portIdx) {
         const mac = String(deviceMac || "").trim().toLowerCase();
@@ -395,6 +405,25 @@ module.exports = function(RED) {
 
         node.getApiKey = () => node.credentials && node.credentials.apiKey;
 
+        // Every request of this connection (official and legacy API) goes
+        // through one gate, so all the nodes using it together never send
+        // more than MAX_PARALLEL_REQUESTS at once.
+        const requestGate = createRequestGate(MAX_PARALLEL_REQUESTS);
+        async function sendToController(method, send) {
+            let response = await requestGate(send);
+            if (method !== "GET") {
+                return response;
+            }
+            for (const delayMs of READ_RETRY_DELAYS_MS) {
+                if (!RETRYABLE_READ_STATUS.has(response && response.statusCode) || node.isClosing) {
+                    break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+                response = await requestGate(send);
+            }
+            return response;
+        }
+
         node.apiRequest = async ({
             path,
             method = "GET",
@@ -421,7 +450,7 @@ module.exports = function(RED) {
             const requestHeaders = buildRequestHeaders(apiKey, headers);
             const requestBody = buildRequestBody(requestHeaders, requestMethod, payload);
 
-            return doRequest(
+            return sendToController(requestMethod, () => doRequest(
                 requestUrl,
                 {
                     method: requestMethod,
@@ -430,7 +459,7 @@ module.exports = function(RED) {
                     rejectUnauthorized: node.rejectUnauthorized
                 },
                 requestBody
-            );
+            ));
         };
 
         // Leaf nodes must delegate outbound UniFi calls to the config node.
@@ -461,7 +490,7 @@ module.exports = function(RED) {
             const requestHeaders = buildRequestHeaders(apiKey, headers);
             const requestBody = buildRequestBody(requestHeaders, requestMethod, payload);
 
-            return doRequest(
+            return sendToController(requestMethod, () => doRequest(
                 requestUrl,
                 {
                     method: requestMethod,
@@ -470,7 +499,7 @@ module.exports = function(RED) {
                     rejectUnauthorized: node.rejectUnauthorized
                 },
                 requestBody
-            );
+            ));
         };
 
         // Leaf nodes must delegate outbound UniFi legacy calls to the config node.
@@ -2279,6 +2308,29 @@ module.exports = function(RED) {
                 }
 
                 if (!scopedClientId) {
+                    return;
+                }
+                // Details are asked only for the clients that can be on this
+                // switch's ports now. 1.1.34 asked for every client, offline
+                // ones included (the controller's known clients): each of
+                // those answered 404 and fell back to reading three full
+                // client lists, about 660 requests per switch read, and three
+                // nodes reading at once made the controller answer 502.
+                // An offline client is on no port, and the detail of a known
+                // client carries no port either.
+                if (client.__unifiUltimateOnline === false) {
+                    return;
+                }
+                // The list names the device the client hangs from, not its
+                // port (Network 11): skip the clients of other devices.
+                const listedUplinkId = firstNonEmptyString([
+                    client.uplinkDeviceId,
+                    client.uplink_device_id,
+                    client.uplink && client.uplink.deviceId,
+                    client.uplink && client.uplink.device_id
+                ]);
+                if (listedUplinkId && !selectedDeviceKeys.has(normalizeString(listedUplinkId).toLowerCase())
+                    && !selectedDeviceKeys.has(normalizeIdentifierKey(listedUplinkId))) {
                     return;
                 }
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.35 Dec 2026
+
+- **Clients Control, fix:** a node switching the PoE of several ports could stop on some of them, for example **DISABLE_POE 5/6**, and the ports left out did not change. This happened when one message reached several Clients Control nodes at once. After its change, each node read the PoE power of its ports. That read also asked the controller for the details of every client the controller has ever seen, offline ones included. With three nodes that was over a thousand requests at the same moment. The controller then answered most of them with an error (502), and the other nodes' changes failed with it. The read now asks only for the clients connected to that switch. On a test controller with 108 clients online, reading 7 switches took 92 requests instead of over 3,000 (3 s instead of 37 s), and the data it gives is the same.
+- **UniFi Network connection:** a connection sends at most 6 requests to the controller at the same time, for all the nodes that use it. A read the controller answers with 502, 503 or 504 is tried again, twice, after a short pause. A change (a write) is not sent again.
+- **Clients Control:** a message with several ports reads the client list and the switches once for all of them. Before, it read them again for each port, about 5 seconds per port, so the node took about 30 seconds to report the result for 6 ports.
+- **Clients Control editor:** the list of switch ports loads faster (on the same controller, 1.3 s instead of 7 s), for the same reason.
+
 ## 1.1.34 Dec 2026
 
 - **Clients Control, PoE:** turning PoE back on now puts the port's own UniFi settings back as they were, instead of leaving a PoE mode on the port. That setting wins over the port's Ethernet port profile, so afterwards the profile no longer controlled the port's PoE. On removes the setting the node added on Off (or the whole port override, if the port had none), or gives back the PoE mode set in UniFi. Settings changed in UniFi meanwhile are kept. The original settings are kept on disk, so this works after a restart.

@@ -95,6 +95,32 @@ function doRequest(url, options, body) {
     });
 }
 
+// Runs at most `limit` tasks at once; the others wait their turn, in order.
+// A task is a function returning a promise.
+function createRequestGate(limit) {
+    const max = Math.max(1, Math.trunc(Number(limit)) || 1);
+    let active = 0;
+    const waiting = [];
+    const startNext = () => {
+        if (active >= max || waiting.length === 0) {
+            return;
+        }
+        active += 1;
+        const { task, resolve, reject } = waiting.shift();
+        Promise.resolve()
+            .then(task)
+            .then(resolve, reject)
+            .finally(() => {
+                active -= 1;
+                startNext();
+            });
+    };
+    return (task) => new Promise((resolve, reject) => {
+        waiting.push({ task, resolve, reject });
+        startNext();
+    });
+}
+
 function buildRequestHeaders(apiKey, msgHeaders) {
     return Object.assign(
         {
@@ -163,6 +189,7 @@ module.exports = {
     applyPortToHost,
     buildQueryString,
     doRequest,
+    createRequestGate,
     buildRequestHeaders,
     buildRequestBody,
     extractNetworkData,

@@ -171,6 +171,32 @@ describe("Clients Control: switching many ports", () => {
         expect(puts).toHaveLength(1);
         expect(node.send.mock.calls[0][0].payload).toMatchObject({ total: 2, ok: 2, failed: 0 });
     });
+
+    // 1.1.35: the power read after the change used to fetch the client list
+    // and the site's devices again for every target (about 5 s each).
+    test("the targets of one message share one read of clients and devices", async () => {
+        const devices = ["sw1", "sw2"].map((id, index) => ({
+            _id: id,
+            mac: `aa:aa:aa:aa:aa:0${index + 1}`,
+            port_table: [{ port_idx: 1, poe_mode: "auto" }],
+            port_overrides: []
+        }));
+        const { server } = createController(devices);
+        server.fetchDevicePorts = jest.fn(async () => [{ idx: 1, name: "Port 1", poePowerW: 0 }]);
+        const node = createNode(server, {
+            targets: JSON.stringify([{ deviceId: "site1::sw1", portIdx: 1 }, { deviceId: "site1::sw2", portIdx: 1 }])
+        });
+        const done = jest.fn();
+
+        node.emit("input", { payload: false }, node.send, done);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(done).toHaveBeenCalledWith();
+        expect(server.fetchDevicePorts.mock.calls.map((call) => call[0])).toEqual(["site1::sw1", "site1::sw2"]);
+        const [first, second] = server.fetchDevicePorts.mock.calls.map((call) => call[1]);
+        expect(first).toEqual(expect.any(Object));
+        expect(second).toBe(first);
+    });
     // 1.1.33: stat/device keeps listing the old overrides while the switch
     // provisions. Two commands in a row on the same switch read that stale
     // list and the second write undid the first. The overrides are now read
