@@ -75,6 +75,55 @@ function createNode(server, config) {
 
 const modeOf = (overrides, idx) => (overrides.find((port) => port.port_idx === idx) || {}).poe_mode;
 
+// A controller with one switch (sw1, PoE ports 1 and 2 on "auto") and a
+// connection that queues the writes per switch, gapMs apart. The first
+// `putFailures` writes are answered with 502.
+function queueServer({ gapMs, putFailures = 0 }) {
+    let saved = [];
+    let failuresLeft = putFailures;
+    const putTimes = [];
+    const locks = new Map();
+    const lastWrite = new Map();
+    const server = {
+        addClient: jest.fn(),
+        removeClient: jest.fn(),
+        getLastPoeMode: jest.fn(() => ""),
+        deviceWriteGapMs: gapMs,
+        runDeviceExclusive: (key, task) => {
+            const run = (locks.get(key) || Promise.resolve()).catch(() => {}).then(task);
+            locks.set(key, run.catch(() => {}));
+            return run;
+        },
+        deviceWriteWaitMs: (key) => (lastWrite.has(key) ? Math.max(0, lastWrite.get(key) + gapMs - Date.now()) : 0),
+        noteDeviceWrite: (key) => lastWrite.set(key, Date.now()),
+        executeNetworkRequest: jest.fn(async () => ({ statusCode: 404, payload: null })),
+        executeLegacyNetworkRequest: jest.fn(async ({ path, method, payload }) => {
+            if (path === "/api/self/sites") {
+                return { statusCode: 200, payload: { data: [{ _id: "site1", name: "default" }] } };
+            }
+            if (path === "/api/s/default/stat/device") {
+                return { statusCode: 200, payload: { data: [{
+                    _id: "sw1",
+                    mac: "aa:aa:aa:aa:aa:01",
+                    port_table: [{ port_idx: 1, poe_mode: "auto", port_poe: true, poe_caps: 7 }, { port_idx: 2, poe_mode: "auto", port_poe: true, poe_caps: 7 }],
+                    port_overrides: JSON.parse(JSON.stringify(saved))
+                }] } };
+            }
+            if (path === "/api/s/default/rest/device/sw1" && method === "PUT") {
+                putTimes.push(Date.now());
+                if (failuresLeft > 0) {
+                    failuresLeft -= 1;
+                    return { statusCode: 502, payload: null };
+                }
+                saved = payload.port_overrides;
+                return { statusCode: 200, payload: { data: [] } };
+            }
+            return { statusCode: 404, payload: null };
+        })
+    };
+    return { server, putTimes, saved: () => saved };
+}
+
 describe("Clients Control: switching many ports", () => {
     test("All on writes each switch once, skips ports already on, restores passthrough", async () => {
         const devices = [
@@ -250,6 +299,55 @@ describe("Clients Control: switching many ports", () => {
         expect(puts).toHaveLength(2);
         expect(modeOf(saved, 1)).toBe("off");
         expect(modeOf(saved, 2)).toBe("off");
+    });
+
+    // 1.1.36: two writes on one switch are at least deviceWriteGapMs apart
+    // (20 s in the connection), so the switch has provisioned the first.
+    test("a second write on the same switch waits for the gap after the first", async () => {
+        const ctl = queueServer({ gapMs: 120 });
+        const node = createNode(ctl.server);
+
+        await Promise.all([
+            node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 1 }], false, "poe"),
+            node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 2 }], false, "poe")
+        ]);
+
+        expect(ctl.putTimes).toHaveLength(2);
+        expect(ctl.putTimes[1] - ctl.putTimes[0]).toBeGreaterThanOrEqual(115);
+        expect(modeOf(ctl.saved(), 1)).toBe("off");
+        expect(modeOf(ctl.saved(), 2)).toBe("off");
+    });
+
+    // 1.1.36: a write the controller refuses (502 while the switch
+    // provisions) is tried again after the pause, and the port changes.
+    test("a failed write is tried again and the port changes", async () => {
+        const ctl = queueServer({ gapMs: 30, putFailures: 1 });
+        const node = createNode(ctl.server);
+
+        const result = await node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 1 }], false, "poe");
+
+        expect(result.failed).toBe(0);
+        expect(ctl.putTimes).toHaveLength(2);
+        expect(modeOf(ctl.saved(), 1)).toBe("off");
+    });
+
+    // 1.1.36: a change that fails every attempt does not stop the queue:
+    // the changes queued after it on the same switch are still made.
+    test("the queue goes on after a change that fails every attempt", async () => {
+        const ctl = queueServer({ gapMs: 10, putFailures: 3 });
+        const node = createNode(ctl.server);
+
+        const [first, second] = await Promise.all([
+            node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 1 }], false, "poe"),
+            node.switchPortsFromEditor([{ deviceId: "site1::sw1", portIdx: 2 }], false, "poe")
+        ]);
+
+        expect(first.failed).toBe(1);
+        expect(first.results[0].error).toMatch(/502/);
+        expect(second.failed).toBe(0);
+        expect(ctl.putTimes).toHaveLength(4);
+        expect(modeOf(ctl.saved(), 1)).toBeUndefined();
+        expect(modeOf(ctl.saved(), 2)).toBe("off");
     });
 });
 

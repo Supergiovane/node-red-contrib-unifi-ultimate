@@ -243,12 +243,27 @@ module.exports = function(RED) {
         // connection: a port change reads the switch's port overrides and
         // writes the whole list back, so two changes at once on the same
         // switch would overwrite each other.
+        // A change that fails does not stop the queue: the next one runs
+        // anyway. A change that never ends (a request left hanging) holds the
+        // queue for at most deviceTaskMaxMs, then the next one runs.
         const deviceLocks = new Map();
+        node.deviceTaskMaxMs = 10 * 60 * 1000;
         node.runDeviceExclusive = (key, task) => {
             const lockKey = normalizeString(key) || "_";
             const previous = deviceLocks.get(lockKey) || Promise.resolve();
             const run = previous.catch(() => {}).then(task);
-            const tail = run.catch(() => {});
+            const settled = run.catch(() => {});
+            let watchdog = null;
+            const tail = Promise.race([
+                settled,
+                new Promise((resolve) => {
+                    watchdog = setTimeout(() => {
+                        node.warn(`UniFi: a port change on ${lockKey} did not end after ${Math.round(node.deviceTaskMaxMs / 1000)}s; the next changes on this switch go ahead.`);
+                        resolve();
+                    }, node.deviceTaskMaxMs);
+                })
+            ]);
+            settled.then(() => clearTimeout(watchdog));
             deviceLocks.set(lockKey, tail);
             tail.then(() => {
                 if (deviceLocks.get(lockKey) === tail) {
@@ -256,6 +271,23 @@ module.exports = function(RED) {
                 }
             });
             return run;
+        };
+
+        // At least 20 seconds between two writes on the same switch, for
+        // every node using this connection: each write makes the switch
+        // provision again, and a write sent while it still provisions the
+        // previous one could be lost or undo it. `deviceWriteWaitMs` says how
+        // long a write must still wait; `noteDeviceWrite` is called when a
+        // write is sent. Used inside `runDeviceExclusive`, so the writes
+        // queue up one after the other.
+        node.deviceWriteGapMs = 20000;
+        const deviceLastWrite = new Map();
+        node.deviceWriteWaitMs = (key) => {
+            const last = deviceLastWrite.get(normalizeString(key) || "_");
+            return last ? Math.max(0, last + node.deviceWriteGapMs - Date.now()) : 0;
+        };
+        node.noteDeviceWrite = (key) => {
+            deviceLastWrite.set(normalizeString(key) || "_", Date.now());
         };
 
         node.getLastPoeMode = (deviceMac, portIdx) => {

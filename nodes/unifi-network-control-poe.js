@@ -767,9 +767,33 @@ module.exports = function(RED) {
         async function applyLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra) {
             if (typeof node.server.runDeviceExclusive === "function") {
                 return node.server.runDeviceExclusive(deviceId,
-                    () => writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra));
+                    () => writeLegacyPortOverridePatchesWithRetry(deviceId, scoped, items, statusText, metaExtra));
             }
-            return writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra);
+            return writeLegacyPortOverridePatchesWithRetry(deviceId, scoped, items, statusText, metaExtra);
+        }
+
+        // A change that fails (the controller answers 502 while the switch
+        // provisions, a read times out...) is tried again, up to
+        // WRITE_ATTEMPTS times in all, after the pause between two writes on
+        // the switch (deviceWriteGapMs, 20 s). It keeps its place in the
+        // switch's queue meanwhile, so the changes stay in order. Every
+        // attempt reads the switch again: a write the controller had applied
+        // despite the error is not sent twice (nothing is left to change).
+        const WRITE_ATTEMPTS = 3;
+        async function writeLegacyPortOverridePatchesWithRetry(deviceId, scoped, items, statusText, metaExtra) {
+            for (let attempt = 1; ; attempt += 1) {
+                try {
+                    return await writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra);
+                } catch (error) {
+                    if (attempt >= WRITE_ATTEMPTS || typeof node.server.executeLegacyNetworkRequest !== "function") {
+                        throw error;
+                    }
+                    const gapMs = Number(node.server.deviceWriteGapMs);
+                    const pauseMs = Number.isFinite(gapMs) && gapMs >= 0 ? gapMs : 0;
+                    setNodeStatus({ fill: "yellow", shape: "ring", text: `Retry ${attempt + 1}/${WRITE_ATTEMPTS} in ${Math.ceil(pauseMs / 1000)}s: ${error.message}` });
+                    await new Promise((resolve) => setTimeout(resolve, pauseMs));
+                }
+            }
         }
 
         // The port overrides as saved in the controller's configuration
@@ -865,7 +889,17 @@ module.exports = function(RED) {
                 runCommits(portOverrides);
                 return { response: { statusCode: 200, payload: null }, metadata: meta(true), changed, failed };
             }
+
+            // The previous write on this switch was less than 20 seconds ago:
+            // wait, then read the switch again and work out the change anew.
+            const waitMs = Number(callServer("deviceWriteWaitMs", deviceId)) || 0;
+            if (waitMs > 0) {
+                setNodeStatus({ fill: "yellow", shape: "ring", text: `Waiting ${Math.ceil(waitMs / 1000)}s: switch busy` });
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+                return writeLegacyPortOverridePatches(deviceId, scoped, items, statusText, metaExtra);
+            }
             setNodeStatus({ fill: "blue", shape: "dot", text: statusText });
+            callServer("noteDeviceWrite", deviceId);
 
             const response = await node.server.executeLegacyNetworkRequest({
                 path,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.36 Dec 2026
+
+- **Clients Control, PoE:** two changes on the same switch are now at least 20 seconds apart. A change that arrives sooner, from a message, from the editor buttons or from another Clients Control node, waits (the node status shows *Waiting …s: switch busy*) and then reads the switch again before writing. Each change makes the switch apply its configuration again, and a change sent while it was still applying the previous one could go wrong. The 20 seconds count for each switch on its own: a change on another switch does not make it wait.
+- **Clients Control, PoE:** the queue of changes on a switch is always carried out to the end, also after an error. Before, a change the controller refused (for example with 502 while the switch was applying the previous one) was lost, and its ports did not change. Now it is tried again up to 3 times in all, 20 seconds apart, reading the switch again each time, and keeps its place in the queue so the changes stay in order. If it still fails it is reported as an error and the next changes are made anyway. A change left hanging holds the queue for 10 minutes at most.
+
 ## 1.1.35 Dec 2026
 
 - **Clients Control, fix:** a node switching the PoE of several ports could stop on some of them, for example **DISABLE_POE 5/6**, and the ports left out did not change. This happened when one message reached several Clients Control nodes at once. After its change, each node read the PoE power of its ports. That read also asked the controller for the details of every client the controller has ever seen, offline ones included. With three nodes that was over a thousand requests at the same moment. The controller then answered most of them with an error (502), and the other nodes' changes failed with it. The read now asks only for the clients connected to that switch. On a test controller with 108 clients online, reading 7 switches took 92 requests instead of over 3,000 (3 s instead of 37 s), and the data it gives is the same.
